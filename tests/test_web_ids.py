@@ -116,7 +116,10 @@ def check():
     panes = set(re.findall(r'data-creator-pane="([^"]+)"', html))
     assert tabs == panes == {'fan', 'performance', 'benchmark'}, '造物者页签与内容不对应'
     for required in ('btn-curve-undo', 'btn-curve-default', 'btn-light-welcome', 'view-settings',
-                     'view-quick', 'quick-kb', 'quick-win', 'fanspeed-enabled', 'fanspeed-value',
+                     'view-quick', 'quick-kb', 'quick-win', 'quick-usb', 'quick-boost',
+                     'fanspeed-enabled', 'fanspeed-value', 'fan-respective',
+                     'fan-respective-state', 'fan-respective-feedback', 'light-timer',
+                     'btn-light-timer', 'light-timer-feedback',
                      'btn-fanspeed-apply', 'btn-fanspeed-off', 'btn-spc-default',
                      'keyboard-preview', 'palette-swatches', 'preset-progress'):
         assert required in id_set, '缺少关键 id：%s' % required

@@ -6,11 +6,12 @@ async function runWebInteractions() {
   const originalSetTimeout = window.setTimeout;
   const originalRaf = window.requestAnimationFrame;
   const saved = {
+    presetEditingId, presetImportDraft, presetImportEpoch,
     lastState, META, histData, presets, plDirty, plFilled, plBusy, plSubmitted, plNeedsRefresh, plEpoch, presetBusy,
     fanSpeedDirty, fanSpeedBusy, fanSpeedSubmitted, lightSelectedColor,
-    lightEffect, lightEditorInit, lightBusy, lightSubmitted,
+    lightEffect, lightEditorInit, lightBusy, lightSubmitted, lightTimerBusy, lightTimerSubmitted,
     creatorModeSeen, creatorActiveTab, fanSource, oemCurve, oemOrig, oemDraft, oemOrigName,
-    oemEpoch, spcEpoch, oemReadAttempted, oemReadError, oemType, oemWriting, oemLoading,
+    oemEpoch, spcEpoch, oemReadAttempted, oemReadError, oemType, oemWriting, oemLoading, fanRespectiveBusy,
     oemDragIndex, oemFocusIndex, oemChartGeometry, curveData, curveLoading,
     spcDirty: [...spcDirty], spcBusy, spcSubmitted, spcNeedsRefresh,
     pending: structuredClone(PENDING), quickSending: [...quickSending], benchWasRunning,
@@ -22,6 +23,9 @@ async function runWebInteractions() {
   const originalView = document.querySelector('.view.active')?.id.replace('view-', '') || 'overview';
   const originalFocus = document.activeElement;
   const originalPresetFormHidden = $('preset-form').hidden;
+  const originalPresetImport = { hidden: $('preset-import-preview').hidden, html: $('preset-import-list').innerHTML,
+    title: $('preset-import-title').textContent, includesHidden: $('preset-form').querySelector('.preset-includes').hidden,
+    saveLabel: $('btn-preset-save').textContent };
   const viewInert = [...document.querySelectorAll('.view')].map((el) => [el, el.inert]);
   const seriesCurrent = Object.values(SERIES).flat().map((series) => ({
     series, had: Object.hasOwn(series, '_cur'), value: series._cur,
@@ -31,7 +35,8 @@ async function runWebInteractions() {
   const controls = [...document.querySelectorAll('input, select')].map((el) => ({
     el, value: el.value, checked: el.checked, disabled: el.disabled, min: el.min, max: el.max,
   }));
-  const feedback = ['preset-progress', 'quick-feedback', 'fanspeed-feedback', 'fan-default-feedback'].map((id) => ({
+  const feedback = ['preset-progress', 'quick-feedback', 'fanspeed-feedback', 'fan-default-feedback',
+    'light-timer-feedback', 'fan-respective-feedback'].map((id) => ({
     el: $(id), text: $(id).textContent, hidden: $(id).hidden,
   }));
   const realState = structuredClone(lastState);
@@ -83,6 +88,8 @@ async function runWebInteractions() {
     results.push(name);
   };
   const reset = () => {
+    presetEditingId = null;
+    cancelPresetImport();
     state = structuredClone(realState);
     state.ts = Date.now() / 1000;
     state.meta = { ...state.meta, fan_curve_expected_name: true };
@@ -92,7 +99,8 @@ async function runWebInteractions() {
     desktopReadAttempted = false; desktopNotice = ''; desktopError = false; desktopNeedsRefresh = false;
     state.capabilities = { ...state.capabilities };
     for (const cap of ['mode.write', 'power_limit.write', 'cpu.tcc.write', 'fan.curve.write',
-      'lighting.rgb.write', 'lighting.effect.write', 'winkey.write', 'fan.switch_speed.write']) {
+      'lighting.rgb.write', 'lighting.effect.write', 'winkey.write', 'fan.switch_speed.write',
+      'usb_charger.write', 'fan.boost', 'fan.respective.write', 'lighting.timer.write']) {
       state.capabilities[cap] = { state: 'verified', channel: 'mqtt' };
     }
     state.channels = state.channels || [];
@@ -111,6 +119,8 @@ async function runWebInteractions() {
     state.hardware.oem.tcc_offset_c = 3; state.hardware.oem.tcc_offset_max = 5;
     state.hardware.oem.tcc_offset_enabled = false;
     state.hardware.oem.kb_power_on = true; state.hardware.oem.win_key_locked = false;
+    state.hardware.oem.usb_charger_on = false; state.hardware.oem.fan_boost_on = false;
+    state.hardware.oem.fan_boost_support = true; state.hardware.oem.close_timer_s = 0;
     state.hardware.oem.kb_effect = 1;
     state.hardware.oem.fan_switch_speed_ms = 500;
     state.hardware.oem.fan_switch_speed_enabled = false;
@@ -119,6 +129,7 @@ async function runWebInteractions() {
     state.hardware.pl4 = null; state.hardware.pl4_setting = null;
     state.bench = { running: false };
     curve = structuredClone(realCurve); curve.stale = false; curve.ts = state.ts;
+    curve.fan_control_respective = true;
     for (const type of ['CPU', 'GPU']) curve.tables[type].forEach((p) => {
       p.duty_pct = p.sentinel ? 100 : p.id === 0 ? 0 : 30 + p.id * 5;
     });
@@ -140,13 +151,14 @@ async function runWebInteractions() {
       oemOrig[type] = oemCurve.tables[type].map((p) => p.duty_pct);
       oemDraft[type] = oemOrig[type].slice();
     }
-    oemType = 'CPU'; oemWriting = false; oemLoading = false; curveLoading = false;
+    oemType = 'CPU'; oemWriting = false; oemLoading = false; curveLoading = false; fanRespectiveBusy = false;
     oemDragIndex = null; oemFocusIndex = null; oemChartGeometry = null;
     curveData = null; spcDirty.clear(); spcBusy = false; spcSubmitted = null; spcNeedsRefresh = false;
     quickSending.clear(); presetBusy = false; presets = []; plDirty = false; plFilled = false;
     plBusy = false; plSubmitted = null; plNeedsRefresh = false; plEpoch++;
     fanSpeedDirty = false; fanSpeedBusy = false; fanSpeedSubmitted = null;
     lightBusy = false; lightSubmitted = null; lightSelectedColor = 0; lightEditorInit = false;
+    lightTimerBusy = false; lightTimerSubmitted = null;
     posts.length = 0; presetSaves.length = 0; stateReadQueue.length = 0;
     heldWrite = null; heldRead = null; readError = null; postError = null;
     skipCurveWrite = false; skipStateWrites.clear(); benchWasRunning = false;
@@ -162,7 +174,8 @@ async function runWebInteractions() {
     if (body) {
       posts.push({ path, body: structuredClone(body) });
       if (!['/api/fan-curve', '/api/power-limits', '/api/tcc', '/api/action',
-        '/api/mode', '/api/fan-switch-speed', '/api/keyboard-effect'].includes(path)) {
+        '/api/mode', '/api/fan-switch-speed', '/api/keyboard-effect', '/api/usb-charger',
+        '/api/fan-boost', '/api/lighting-timer', '/api/fan-respective'].includes(path)) {
         unexpected.push(path);
         throw new Error('交互测试禁止未声明的 POST：' + path);
       }
@@ -194,6 +207,14 @@ async function runWebInteractions() {
       } else if (path === '/api/fan-switch-speed') {
         state.hardware.oem.fan_switch_speed_enabled = body.enabled;
         if (body.enabled) state.hardware.oem.fan_switch_speed_ms = body.ms;
+      } else if (path === '/api/usb-charger') {
+        state.hardware.oem.usb_charger_on = body.on;
+      } else if (path === '/api/fan-boost') {
+        state.hardware.oem.fan_boost_on = body.on;
+      } else if (path === '/api/lighting-timer') {
+        state.hardware.oem.close_timer_s = body.seconds;
+      } else if (path === '/api/fan-respective') {
+        curve.fan_control_respective = body.enabled;
       }
       // 灯效故意不自动回声，保留旧用例对等待锁的验证。
       return { ok: true, detail: skipCurveWrite ? '已下发，等待回读' : '回读一致' };
@@ -229,7 +250,7 @@ async function runWebInteractions() {
   };
   window.confirm = () => true;
   // 保存方案同样只落内存，不污染用户的 localStorage。
-  savePresets = () => { presetSaves.push(structuredClone(presets)); };
+  savePresets = (next = presets) => { presets = next; presetSaves.push(structuredClone(presets)); return true; };
   META = structuredClone(saved.META);
   histData = structuredClone(saved.histData);
   // 撤销本轮操作留下的延迟 poll，避免退出 mock 后再请求真实服务。
@@ -431,7 +452,7 @@ async function runWebInteractions() {
         if (invalid === 'missing') defaults = { ok: false, reason: '未找到本机默认缓存' };
         if (invalid === 'temperature') defaults.tables.CPU[1].up_t--;
         if (invalid === 'down') defaults.tables.CPU[1].down_t--;
-        if (invalid === 'name') defaults.name = 'M2T1';
+        if (invalid === 'name') defaults.name = curve.name === 'M2T1' ? 'M3T1' : 'M2T1';
         if (invalid === 'shape') defaults.tables.CPU.pop();
         await $('btn-curve-default').onclick();
         assert(JSON.stringify(oemDraft) === draft && !posts.length && !oemLoading, '无效默认覆盖草稿或写设备：' + invalid);
@@ -620,6 +641,7 @@ async function runWebInteractions() {
     await check('快速开关拒绝未知值、未验证能力、过期或断开连接', async () => {
       for (const [id, field, cap] of [
         ['kb', 'kb_power_on', 'lighting.rgb.write'], ['win', 'win_key_locked', 'winkey.write'],
+        ['usb', 'usb_charger_on', 'usb_charger.write'], ['boost', 'fan_boost_on', 'fan.boost'],
       ]) {
         for (const reason of ['unknown', 'unverified', 'missing-cap', 'stale', 'offline']) {
           reset();
@@ -632,10 +654,79 @@ async function runWebInteractions() {
           const button = $('quick-' + id);
           assert(button.disabled, id + ' 在 ' + reason + ' 时仍可点');
           await button.onclick();
-          assert(posts.length === 0 && !quickSending.size && !PENDING.kbpower && !PENDING.winkey,
-            id + ' 在 ' + reason + ' 时仍发送命令');
+          assert(posts.length === 0 && !quickSending.size && !PENDING.kbpower && !PENDING.winkey
+            && !PENDING.usbcharger && !PENDING.fanboost, id + ' 在 ' + reason + ' 时仍发送命令');
         }
       }
+    });
+    await check('USB 与强冷走专用接口，已下发和已生效分阶段确认', async () => {
+      for (const spec of [
+        { id: 'usb', key: 'usbcharger', field: 'usb_charger_on', endpoint: '/api/usb-charger' },
+        { id: 'boost', key: 'fanboost', field: 'fan_boost_on', endpoint: '/api/fan-boost' },
+      ]) {
+        reset(); showView('quick');
+        const button = $('quick-' + spec.id);
+        assert(!button.disabled, spec.id + ' 初始不可用');
+        skipStateWrites.add(spec.endpoint);
+        const gate = defer(); heldWrite = gate.promise;
+        const sending = track(button.onclick());
+        assert(quickSending.has(spec.id) && button.disabled, spec.id + ' 发送期间未锁定');
+        await poll(); await button.onclick();
+        assert(posts.length === 1 && posts[0].path === spec.endpoint && posts[0].body.on === true,
+          spec.id + ' 重复发送或没有使用专用接口');
+        gate.resolve(); heldWrite = null; await sending; await poll();
+        assert(PENDING[spec.key]?.want === true && button.disabled
+          && $('quick-feedback').textContent.includes('已下发'), spec.id + ' 未回读就当成已生效');
+        state.hardware.oem[spec.field] = true; await poll();
+        assert(!PENDING[spec.key] && !quickSending.size && !button.disabled
+          && $('quick-feedback').textContent.includes('已生效'), spec.id + ' 回读后未确认');
+        skipStateWrites.delete(spec.endpoint);
+        await button.onclick(); await poll();
+        assert(posts.length === 2 && state.hardware.oem[spec.field] === false,
+          spec.id + ' 反向操作没有确认 mock 读数');
+      }
+    });
+    await check('灯效休眠独立于背光编辑器，等待秒数回读后才显示已生效', async () => {
+      reset(); showView('lighting'); state.hardware.oem.kb_power_on = false; await poll();
+      assert(!$('light-timer').disabled && !$('btn-light-timer').disabled, '背光关闭时休眠设置被错误锁死');
+      $('light-timer').value = '10800'; skipStateWrites.add('/api/lighting-timer');
+      const gate = defer(); heldWrite = gate.promise;
+      const saving = track($('btn-light-timer').onclick());
+      assert(lightTimerBusy && $('light-timer').disabled, '休眠发送期间未锁定');
+      await $('btn-light-timer').onclick();
+      assert(posts.length === 1 && posts[0].body.seconds === 10800, '休眠重复发送或秒数错误');
+      gate.resolve(); heldWrite = null; await saving; await poll();
+      assert(lightTimerSubmitted?.want === 10800 && $('btn-light-timer').disabled
+        && $('light-timer-feedback').textContent.includes('已下发'), 'POST 成功被误当成已生效');
+      state.hardware.oem.close_timer_s = 10800; await poll();
+      assert(!lightTimerSubmitted && !lightTimerBusy && !$('btn-light-timer').disabled
+        && $('light-timer-feedback').textContent.includes('已生效'), '休眠回读后未解锁确认');
+      $('light-timer').value = '0'; skipStateWrites.delete('/api/lighting-timer');
+      await $('btn-light-timer').onclick(); await poll();
+      assert(posts.length === 2 && posts[1].body.seconds === 0
+        && state.hardware.oem.close_timer_s === 0, '关闭休眠没有确认 0 秒读数');
+    });
+    await check('分风扇先显示已下发，Fan/Table 一致后已生效且不覆盖曲线草稿', async () => {
+      reset(); oemDraft.CPU[1] += 1; oemDraft.GPU[1] += 1;
+      const drafts = structuredClone(oemDraft), gate = defer(); heldRead = gate.promise;
+      const saving = track($('fan-respective').onclick()); await flush();
+      assert(posts.length === 1 && posts[0].path === '/api/fan-respective'
+        && posts[0].body.enabled === false && fanRespectiveBusy && oemWriting, '分风扇没有进入发送与回读锁');
+      assert($('fan-respective-feedback').textContent.includes('已下发'), '分风扇缺少已下发阶段');
+      gate.resolve(); heldRead = null; await saving; await poll();
+      assert(!fanRespectiveBusy && !oemWriting && oemCurve.fan_control_respective === false
+        && $('fan-respective-feedback').textContent.includes('已生效'), '分风扇回读后未确认');
+      assert(JSON.stringify(oemDraft) === JSON.stringify(drafts) && posts.length === 1,
+        '分风扇回读覆盖曲线草稿或重复写入');
+    });
+    await check('分风扇已下发但回读不一致时明确未确认并保留草稿', async () => {
+      reset(); oemDraft.CPU[1] += 1; const drafts = structuredClone(oemDraft);
+      skipStateWrites.add('/api/fan-respective');
+      await $('fan-respective').onclick(); await poll();
+      assert(posts.length === 1 && !fanRespectiveBusy && !oemWriting
+        && oemCurve.fan_control_respective === true, '回读不一致却修改了本地标志或死锁');
+      assert($('fan-respective-feedback').textContent.includes('已下发，但未确认')
+        && JSON.stringify(oemDraft) === JSON.stringify(drafts), '未确认提示或草稿保留失败');
     });
     reset();
     await check('风扇响应开关与间隔草稿不被非焦点轮询覆盖', async () => {
@@ -1293,6 +1384,178 @@ async function runWebInteractions() {
         } else assert(!p.tcc && !p.fanSpeed && !p.lighting, '方案加入了未勾选的项目');
       }
     });
+    const presetFile = (items) => new File([encodePresetFile(items)], 'test.json', { type: 'application/json' });
+    const rejectsPreset = (changeDoc) => {
+      const doc = JSON.parse(encodePresetFile([makePreset()]));
+      changeDoc(doc);
+      let rejected = false;
+      try { decodePresetFile(JSON.stringify(doc)); } catch { rejected = true; }
+      assert(rejected, '无效方案文件被接纳');
+    };
+    await check('Umi 方案备份往返保持设置且不导出机器信息或额外字段', () => {
+      reset(); const p = { ...makePreset(), lighting: lightingEditorPayload(), privatePath: 'private', credential: 'private' };
+      const text = encodePresetFile([p]), parsed = JSON.parse(text);
+      assert(!text.includes('private') && !text.includes('"id"') && !text.includes('"ts"'), '备份泄露额外字段');
+      assert(parsed.format === PRESET_FORMAT && parsed.version === 1, '缺少版本标识');
+      assert(JSON.stringify(decodePresetFile('\uFEFF' + text)[0]) === JSON.stringify(presetContent(p)), '往返改变设置');
+      assert(!posts.length && !presetSaves.length, '编码触发副作用');
+    });
+    await check('方案导入拒绝损坏 JSON、异格式、新版本、空包与过多方案', () => {
+      reset();
+      rejectsPreset((d) => { d.format = 'revolight'; });
+      rejectsPreset((d) => { d.version = 2; });
+      rejectsPreset((d) => { d.presets = []; });
+      rejectsPreset((d) => { d.presets = Array(51).fill(d.presets[0]); });
+      rejectsPreset((d) => { d.extra = 'unknown'; });
+      for (const text of ['{broken', 'null', '[]', ' '.repeat(PRESET_FILE_LIMIT + 1)]) {
+        let rejected = false; try { decodePresetFile(text); } catch { rejected = true; }
+        assert(rejected, '损坏或超限文件未拒绝');
+      }
+    });
+    await check('方案导入严格拒绝字段越界、布尔数值、未知命令及错误灯效组合', () => {
+      reset();
+      for (const mutate of [
+        (p) => { p.name = ''; }, (p) => { p.name = '字'.repeat(25); },
+        (p) => { p.name = 'a\nb'; }, (p) => { p.mode = 'unknown'; },
+        (p) => { p.tcc.value = true; }, (p) => { p.tcc.value = 6; },
+        (p) => { p.fanSpeed.ms = 99; }, (p) => { p.fanSpeed.enabled = 1; },
+        (p) => { p.command = 'arbitrary'; }, (p) => { p.mode = 'office'; },
+        (p) => { p.tcc.extra = 'unexpected'; }, (p) => { p.tcc = null; },
+        (p) => { p.lighting = { ...lightingEditorPayload(), welcome: true }; },
+        (p) => { p.lighting = { ...lightingEditorPayload(), colors: [[999, 0, 0]] }; },
+        (p) => { p.lighting = { ...lightingEditorPayload(), effect: 'Single', direction: 'LeftRight' }; },
+      ]) rejectsPreset((d) => mutate(d.presets[0]));
+      assert(!posts.length && !presetSaves.length, '拒绝文件时触发副作用');
+    });
+    await check('风扇响应方案必须使用 100 ms 步长，非法本地值在任何写入前拒绝', async () => {
+      reset();
+      for (const ms of [101, 151, 1999]) {
+        rejectsPreset((d) => { d.presets[0].fanSpeed.ms = ms; });
+        const p = makePreset(); p.fanSpeed.ms = ms; presets = [p];
+        await applyPreset(p.id);
+        assert(!posts.length && !presetBusy, '步长错误仍执行了方案前序写入');
+      }
+      for (let ms = 100; ms <= 2000; ms += 100) {
+        const p = makePreset(); p.fanSpeed.ms = ms;
+        assert(decodePresetFile(encodePresetFile([p]))[0].fanSpeed.ms === ms, '合法步长被拒绝');
+      }
+    });
+    await check('导入先预览，明确保存才增加方案，且断线可管理方案', async () => {
+      reset(); const p = makePreset(); lastState = null;
+      await previewPresetImport(presetFile([p]));
+      assert(!presets.length && !presetSaves.length && !$('preset-import-preview').hidden, '预览偷偷落盘');
+      assert($('preset-import-list').textContent.includes(p.name), '预览缺少名称');
+      $('btn-preset-import-save').click();
+      assert(presets.length === 1 && presetSaves.length === 1 && !posts.length, '导入未保存或写了硬件');
+      assert(presets[0].id !== p.id && $('preset-import-preview').hidden, '复用来源ID或未关闭预览');
+    });
+    await check('重复名称导入保留原方案且为新副本分配独立标识', async () => {
+      reset(); const p = makePreset(); presets = [p]; const original = JSON.stringify(p);
+      await previewPresetImport(presetFile([p, p])); commitPresetImport();
+      assert(presets.length === 3 && new Set(presets.map((x) => x.id)).size === 3, '碰撞覆盖了方案');
+      assert(new Set(presets.map((x) => x.name)).size === 3 && presets.every((x) => x.name.length <= 24), '未处理重名');
+      assert(JSON.stringify(presets[2]) === original && !posts.length, '原方案或硬件被改变');
+    });
+    await check('导入预览对恶意名称转义且取消不保存', async () => {
+      reset(); const p = { ...makePreset(), name: '<img src=x onerror=x>' };
+      await previewPresetImport(presetFile([p]));
+      assert(!$('preset-import-list').querySelector('img') && $('preset-import-list').textContent.includes('<img'), '名称变成 HTML');
+      $('btn-preset-import-cancel').click();
+      assert(!presetImportDraft && !$('preset-import-list').children.length && !presetSaves.length && !posts.length, '取消仍产生副作用');
+    });
+    await check('整包校验失败或文件超限不留下部分导入内容', async () => {
+      reset(); const doc = JSON.parse(encodePresetFile([makePreset(), makePreset()])); doc.presets[1].tcc.value = 99;
+      await previewPresetImport(new File([JSON.stringify(doc)], 'bad.json'));
+      assert(!presetImportDraft && $('preset-import-preview').hidden && !presetSaves.length, '只保存了包中合法部分');
+      let read = false;
+      await previewPresetImport({ size: PRESET_FILE_LIMIT + 1, text: async () => { read = true; return ''; } });
+      assert(!read && !presetSaves.length, '超大文件仍读取到内存');
+    });
+    await check('延迟文件读取不能覆盖较新预览或取消操作', async () => {
+      reset(); const old = defer(), oldText = encodePresetFile([{ ...makePreset(), name: '旧' }]);
+      const reading = track(previewPresetImport({ size: 10, text: () => old.promise }));
+      await previewPresetImport(presetFile([{ ...makePreset(), name: '新' }]));
+      old.resolve(oldText); await reading;
+      assert(presetImportDraft[0].name === '新', '旧文件覆盖新预览');
+      const cancelled = defer();
+      const later = track(previewPresetImport({ size: 10, text: () => cancelled.promise }));
+      cancelPresetImport(); cancelled.resolve(oldText); await later;
+      assert(!presetImportDraft && $('preset-import-preview').hidden && !presetSaves.length, '取消后迟到文件复活');
+    });
+    await check('导入总量与硬件应用锁均在保存时重查', async () => {
+      reset(); await previewPresetImport(presetFile([makePreset()]));
+      presetBusy = true; commitPresetImport();
+      assert(!presetSaves.length && !!presetImportDraft, '忙时提交导入');
+      presetBusy = false;
+      const store = savePresets; savePresets = originalSavePresets;
+      presets = Array.from({ length: 50 }, (_, i) => ({ ...makePreset(), id: String(i) }));
+      try { commitPresetImport(); } finally { savePresets = store; }
+      assert(presets.length === 50 && !!presetImportDraft, '保存时未重查上限');
+    });
+    await check('重命名保留设置和 ID，离线可用，取消或非法名称不改变方案', () => {
+      reset(); const p = makePreset(); presets = [p]; renderPresets(); lastState = null;
+      document.querySelector('[data-rename]').click();
+      assert(presetEditingId === p.id && $('preset-form').querySelector('.preset-includes').hidden, '重命名没有单独表单状态');
+      $('preset-name').value = '新的名字'; $('btn-preset-save').click();
+      assert(JSON.stringify(presets[0]) === JSON.stringify({ ...p, name: '新的名字' }) && !posts.length, '重命名改变硬件内容');
+      document.querySelector('[data-rename]').click(); $('preset-name').value = ''; $('btn-preset-save').click();
+      assert(!$('preset-form').hidden && presets[0].name === '新的名字', '非法名字被保存');
+      $('btn-preset-cancel').click(); assert(!presetEditingId, '取消后仍在重命名模式');
+    });
+    await check('旧版超限方案仍可重命名和逐项删除，但不能继续增加', () => {
+      reset(); const originalSetItem = Storage.prototype.setItem, store = savePresets, written = [];
+      savePresets = originalSavePresets;
+      Storage.prototype.setItem = (key, value) => { assert(key === PRESET_KEY, '非方案存储'); written.push(JSON.parse(value)); };
+      try {
+        presets = Array.from({ length: 52 }, (_, i) => ({ ...makePreset(), id: String(i) })); renderPresets();
+        document.querySelector('[data-rename]').click(); $('preset-name').value = '旧方案改名'; $('btn-preset-save').click();
+        assert(presets.length === 52 && presets[0].name === '旧方案改名', '存量超限导致无法改名');
+        document.querySelector('[data-del]').click();
+        assert(presets.length === 51 && written.at(-1).length === 51, '存量超限导致删除无法落盘');
+        assert(!savePresets([...presets, makePreset()]) && presets.length === 51, '超限存量仍允许增加');
+        document.querySelector('[data-del]').click();
+        assert(presets.length === 50 && written.at(-1).length === 50 && !posts.length, '无法整理至上限或触发硬件');
+        assert(!savePresets([...presets, makePreset()]), '到达上限后仍允许增加');
+      } finally { Storage.prototype.setItem = originalSetItem; savePresets = store; }
+    });
+    await check('存储失败时新增、删除、重命名和导入均保留原列表，不假报成功', async () => {
+      reset(); const originalSetItem = Storage.prototype.setItem, store = savePresets;
+      savePresets = originalSavePresets;
+      Storage.prototype.setItem = function(key) { if (key === PRESET_KEY) throw new Error('quota'); };
+      try {
+        presets = [makePreset()]; renderPresets(); const before = JSON.stringify(presets);
+        document.querySelector('[data-del]').click();
+        assert(JSON.stringify(presets) === before, '删除失败仍丢方案');
+        document.querySelector('[data-rename]').click(); $('preset-name').value = '不能保存'; $('btn-preset-save').click();
+        assert(JSON.stringify(presets) === before && !$('preset-form').hidden, '重命名失败仍修改或关闭表单');
+        await previewPresetImport(presetFile([makePreset()])); commitPresetImport();
+        assert(JSON.stringify(presets) === before && !!presetImportDraft, '导入失败丢预览或改变列表');
+        showPresetForm(true); $('preset-name').value = '新增';
+        for (const key of ['mode', 'tcc', 'fanspeed', 'light']) $('preset-inc-' + key).checked = key === 'mode';
+        $('btn-preset-save').click();
+        assert(JSON.stringify(presets) === before && !$('preset-form').hidden && !posts.length, '新增失败仍报成功或写硬件');
+        assert(document.querySelector('.toast').textContent.includes('保存失败'), '失败提示被成功消息覆盖');
+      } finally { Storage.prototype.setItem = originalSetItem; savePresets = store; }
+    });
+    await check('损坏本地方案在应用前拒绝，不发任何设备命令', async () => {
+      reset(); const p = makePreset(); p.tcc.value = 999; presets = [p];
+      await applyPreset(p.id);
+      assert(!posts.length && !presetBusy, '无效本地值仍写设备');
+    });
+    await check('单项和全量导出按钮生成当前方案快照而非旧导入对象', async () => {
+      reset(); const originalUrl = URL.createObjectURL, originalRevoke = URL.revokeObjectURL;
+      const originalClick = HTMLAnchorElement.prototype.click, blobs = [], downloads = [];
+      URL.createObjectURL = (blob) => { blobs.push(blob); return 'blob:test'; };
+      URL.revokeObjectURL = () => {};
+      HTMLAnchorElement.prototype.click = function() { downloads.push(this.download); };
+      try {
+        presets = [makePreset(), { ...makePreset(), id: 'second', name: '第二个' }]; renderPresets();
+        document.querySelector('[data-export]').click(); $('btn-preset-export').click();
+        assert(blobs.length === 2 && downloads.every((name) => name === 'umi-presets.json'), '导出按钮未生成下载');
+        assert(decodePresetFile(await blobs[0].text()).length === 1
+          && decodePresetFile(await blobs[1].text()).length === 2 && !posts.length && !presetSaves.length, '导出内容或副作用错误');
+      } finally { URL.createObjectURL = originalUrl; URL.revokeObjectURL = originalRevoke; HTMLAnchorElement.prototype.click = originalClick; }
+    });
     await check('OEM 曲线接受扩展转换后的 hsla 颜色，渐变使用语义 fill tokens', () => {
       reset(); showView('creator'); showCreatorTab('fan');
       const originalChartColor = chartColor;
@@ -1336,11 +1599,12 @@ async function runWebInteractions() {
       if (typeof stateRequestId !== 'undefined') stateRequestId = saved.stateRequestId;
       if (typeof stateSettledId !== 'undefined') stateSettledId = saved.stateSettledId;
       if (typeof stateSnapshotTs !== 'undefined') stateSnapshotTs = saved.stateSnapshotTs;
-      ({ lastState, META, histData, presets, plDirty, plFilled, plBusy, plSubmitted, plNeedsRefresh, plEpoch, presetBusy,
+      ({ presetEditingId, presetImportDraft, presetImportEpoch,
+        lastState, META, histData, presets, plDirty, plFilled, plBusy, plSubmitted, plNeedsRefresh, plEpoch, presetBusy,
         fanSpeedDirty, fanSpeedBusy, fanSpeedSubmitted, lightSelectedColor,
-        lightEffect, lightEditorInit, lightBusy, lightSubmitted,
+        lightEffect, lightEditorInit, lightBusy, lightSubmitted, lightTimerBusy, lightTimerSubmitted,
         creatorModeSeen, creatorActiveTab, fanSource, oemCurve, oemOrig, oemDraft, oemOrigName,
-        oemEpoch, spcEpoch, oemReadAttempted, oemReadError, oemType, oemWriting, oemLoading,
+        oemEpoch, spcEpoch, oemReadAttempted, oemReadError, oemType, oemWriting, oemLoading, fanRespectiveBusy,
         oemDragIndex, oemFocusIndex, oemChartGeometry, curveData, curveLoading,
         spcBusy, spcSubmitted, spcNeedsRefresh, benchWasRunning,
         desktopPrefs, desktopBusy, desktopEpoch, desktopReadAttempted, desktopNotice, desktopError, desktopNeedsRefresh } = saved);
@@ -1369,6 +1633,11 @@ async function runWebInteractions() {
       updateLightVals(); syncLightPreview();
       feedback.forEach(({ el, text, hidden }) => { el.textContent = text; el.hidden = hidden; });
       $('preset-form').hidden = originalPresetFormHidden;
+      $('preset-form').querySelector('.preset-includes').hidden = originalPresetImport.includesHidden;
+      $('btn-preset-save').textContent = originalPresetImport.saveLabel;
+      $('preset-import-preview').hidden = originalPresetImport.hidden;
+      $('preset-import-list').innerHTML = originalPresetImport.html;
+      $('preset-import-title').textContent = originalPresetImport.title;
       viewInert.forEach(([el, inert]) => { el.inert = inert; });
       if (originalFocus?.isConnected) originalFocus.focus({ preventScroll: true });
       try {
@@ -1680,11 +1949,191 @@ async function runDesktopPreferencesInteractions(transportApi = api) {
   }
 }
 
+async function runDeviceSwitchInteractions() {
+  const saved = { lastState, api, poll, lightTimerBusy, lightTimerSubmitted, fanRespectiveBusy,
+    fanSource, oemCurve, oemDraft, oemLoading, oemWriting, curveLoading, oemEpoch, presetBusy,
+    pending: structuredClone(PENDING), quickSending: [...quickSending] };
+  const calls = [], cases = [], notices = [];
+  let state, curve, heldWrite, heldRead, failure;
+  const skipped = new Set();
+  const assert = (ok, text) => { if (!ok) throw new Error(text); };
+  const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+  const defer = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+  const points = () => Array.from({ length: 16 }, (_, id) => ({
+    id, up_t: id === 15 ? 255 : id === 0 ? 0 : 45 + id, down_t: 40 + id,
+    duty_pct: id === 0 ? 0 : 30 + id, sentinel: id === 15, mailbox: false,
+  }));
+  const reset = () => {
+    state = { ts: Date.now() / 1000, channels: [{ name: 'mqtt', alive: true }],
+      capabilities: Object.fromEntries(['usb_charger.write', 'fan.boost', 'fan.respective.write',
+        'lighting.timer.write', 'lighting.rgb.write', 'winkey.write'].map((cap) => [cap, { state: 'verified' }])),
+      hardware: { fan_mode_flag: 'Turbo_Mode', oem: { profile_name: 'Mode3', fan_table: 'M3T1',
+        usb_charger_on: false, fan_boost_on: false, close_timer_s: 0,
+        kb_power_on: false, win_key_locked: false } } };
+    curve = { ok: true, name: 'M3T1', stale: false, fan_control_respective: true,
+      tables: { CPU: points(), GPU: points() } };
+    lastState = structuredClone(state);
+    fanSource = 'mqtt'; oemCurve = structuredClone(curve);
+    oemDraft = { CPU: curve.tables.CPU.map((p) => p.duty_pct), GPU: curve.tables.GPU.map((p) => p.duty_pct) };
+    oemLoading = false; oemWriting = false; curveLoading = false; oemEpoch = 1; presetBusy = false;
+    lightTimerBusy = false; lightTimerSubmitted = null; fanRespectiveBusy = false;
+    Object.keys(PENDING).forEach((key) => delete PENDING[key]); quickSending.clear();
+    heldWrite = heldRead = failure = null; skipped.clear(); calls.length = 0; notices.length = 0;
+    for (const id of ['quick-feedback', 'light-timer-feedback', 'fan-respective-feedback']) setText(id, '');
+    renderQuick(lastState); renderLightTimer(lastState); renderFanRespective();
+  };
+  const check = async (name, fn) => { await fn(); cases.push(name); };
+  toast = (text, bad) => notices.push({ text, bad: !!bad });
+  api = async (path, body) => {
+    if (body) {
+      calls.push({ path, body: structuredClone(body) });
+      if (heldWrite) await heldWrite;
+      if (failure?.path === path) throw new Error(failure.message);
+      if (!skipped.has(path)) {
+        if (path === '/api/usb-charger') state.hardware.oem.usb_charger_on = body.on;
+        else if (path === '/api/fan-boost') state.hardware.oem.fan_boost_on = body.on;
+        else if (path === '/api/lighting-timer') state.hardware.oem.close_timer_s = body.seconds;
+        else if (path === '/api/fan-respective') curve.fan_control_respective = body.enabled;
+        else throw new Error('unexpected POST: ' + path);
+      }
+      return { ok: true, detail: 'mock accepted' };
+    }
+    assert(path === '/api/fan-curve?source=mqtt', 'unexpected GET: ' + path);
+    if (heldRead) await heldRead;
+    return structuredClone(curve);
+  };
+  poll = async () => {
+    lastState = structuredClone(state);
+    const oem = lastState.hardware.oem;
+    pendingFor('usbcharger', deviceOnline(lastState) ? oem.usb_charger_on : null);
+    pendingFor('fanboost', deviceOnline(lastState) ? oem.fan_boost_on : null);
+    renderQuick(lastState); renderLightTimer(lastState); renderFanRespective();
+    return true;
+  };
+  try {
+    await check('USB and boost use dedicated endpoints and separate dispatched from confirmed', async () => {
+      for (const spec of [{ id: 'usb', key: 'usbcharger', field: 'usb_charger_on', endpoint: '/api/usb-charger' },
+        { id: 'boost', key: 'fanboost', field: 'fan_boost_on', endpoint: '/api/fan-boost' }]) {
+        reset(); skipped.add(spec.endpoint);
+        const gate = defer(); heldWrite = gate.promise;
+        const action = toggleQuick(spec.id);
+        assert(quickSending.has(spec.id) && $('quick-' + spec.id).disabled, spec.id + ' did not lock');
+        await poll(); await toggleQuick(spec.id);
+        assert(calls.length === 1 && calls[0].path === spec.endpoint && calls[0].body.on === true,
+          spec.id + ' duplicated or used the wrong endpoint');
+        gate.resolve(); heldWrite = null; await action; await poll();
+        assert(PENDING[spec.key]?.want === true && $('quick-' + spec.id).disabled
+          && $('quick-feedback').textContent.includes('已下发'), spec.id + ' skipped dispatched state');
+        state.hardware.oem[spec.field] = true; await poll();
+        assert(!PENDING[spec.key] && !$('quick-' + spec.id).disabled
+          && $('quick-feedback').textContent.includes('已生效'), spec.id + ' did not confirm readback');
+      }
+    });
+    await check('quick switches reject stale, offline, unknown and unverified states without POST', async () => {
+      for (const spec of [{ id: 'usb', field: 'usb_charger_on', cap: 'usb_charger.write' },
+        { id: 'boost', field: 'fan_boost_on', cap: 'fan.boost' }]) {
+        for (const reason of ['stale', 'offline', 'unknown', 'unverified', 'missing-cap']) {
+          reset();
+          if (reason === 'stale') state.ts -= 60;
+          if (reason === 'offline') state.channels[0].alive = false;
+          if (reason === 'unknown') state.hardware.oem[spec.field] = null;
+          if (reason === 'unverified') state.capabilities[spec.cap].state = 'unknown';
+          if (reason === 'missing-cap') delete state.capabilities[spec.cap];
+          await poll(); await toggleQuick(spec.id);
+          assert($('quick-' + spec.id).disabled && !calls.length && !quickSending.size,
+            spec.id + ' bypassed ' + reason);
+        }
+      }
+    });
+    await check('failed quick POST releases busy without manufacturing pending or success', async () => {
+      reset(); failure = { path: '/api/usb-charger', message: 'mock rejected' };
+      await toggleQuick('usb'); await poll();
+      assert(!quickSending.size && !PENDING.usbcharger && $('quick-feedback').textContent.includes('未完成'),
+        'failed USB POST left pending or success feedback');
+      assert(notices.some((n) => n.bad) && !notices.some((n) => !n.bad), 'failed USB POST showed success toast');
+    });
+    await check('light timer waits for exact seconds and works with backlight off', async () => {
+      reset(); $('light-timer').value = '10800'; skipped.add('/api/lighting-timer');
+      const gate = defer(); heldWrite = gate.promise;
+      const action = applyLightTimer();
+      assert(lightTimerBusy && $('light-timer').disabled, 'timer did not lock while POST was pending');
+      await applyLightTimer(); assert(calls.length === 1, 'timer duplicated during POST');
+      gate.resolve(); heldWrite = null; await action; await poll();
+      assert(lightTimerSubmitted?.want === 10800 && $('light-timer-feedback').textContent.includes('已下发'),
+        'timer POST was treated as confirmed');
+      state.hardware.oem.close_timer_s = 10800; await poll();
+      assert(!lightTimerSubmitted && !lightTimerBusy && $('light-timer-feedback').textContent.includes('已生效'),
+        'timer exact readback did not confirm');
+      $('light-timer').value = '0'; skipped.delete('/api/lighting-timer');
+      await applyLightTimer(); await poll();
+      assert(calls.length === 2 && calls[1].body.seconds === 0 && state.hardware.oem.close_timer_s === 0,
+        'timer off did not use zero seconds');
+    });
+    await check('light timer timeout and POST failure remain explicit and retryable', async () => {
+      reset(); $('light-timer').value = '10'; skipped.add('/api/lighting-timer');
+      await applyLightTimer(); lightTimerSubmitted.until = Date.now() - 1; await poll();
+      assert(!lightTimerSubmitted && $('light-timer-feedback').textContent.includes('未等到')
+        && !$('btn-light-timer').disabled, 'timer timeout stayed locked or hid uncertainty');
+      reset(); $('light-timer').value = '10'; failure = { path: '/api/lighting-timer', message: 'timer rejected' };
+      await applyLightTimer();
+      assert(!lightTimerBusy && !lightTimerSubmitted && $('light-timer-feedback').textContent.includes('未完成'),
+        'timer failure manufactured submitted state');
+    });
+    await check('respective fan readback confirms without replacing either curve draft', async () => {
+      reset(); oemDraft.CPU[1]++; oemDraft.GPU[1]++;
+      const drafts = structuredClone(oemDraft), gate = defer(); heldRead = gate.promise;
+      const action = toggleFanRespective(); await flush();
+      assert(calls.length === 1 && calls[0].body.enabled === false && fanRespectiveBusy && oemWriting,
+        'respective fan did not hold its readback lock');
+      assert($('fan-respective-feedback').textContent.includes('已下发'), 'respective fan missed dispatched state');
+      gate.resolve(); heldRead = null; await action; await poll();
+      assert(!fanRespectiveBusy && !oemWriting && oemCurve.fan_control_respective === false
+        && $('fan-respective-feedback').textContent.includes('已生效'), 'respective fan did not confirm');
+      assert(JSON.stringify(oemDraft) === JSON.stringify(drafts), 'respective fan replaced curve drafts');
+    });
+    await check('respective fan mismatch says dispatched but unconfirmed and preserves drafts', async () => {
+      reset(); oemDraft.CPU[1]++; const drafts = structuredClone(oemDraft); skipped.add('/api/fan-respective');
+      await toggleFanRespective(); await poll();
+      assert(!fanRespectiveBusy && !oemWriting && oemCurve.fan_control_respective === true
+        && $('fan-respective-feedback').textContent.includes('已下发，但未确认'), 'mismatch was reported as success');
+      assert(JSON.stringify(oemDraft) === JSON.stringify(drafts) && calls.length === 1,
+        'mismatch changed drafts or retried automatically');
+    });
+    await check('respective fan refuses stale, offline, unverified and unknown flags', async () => {
+      for (const reason of ['stale-state', 'offline', 'unverified', 'stale-curve', 'unknown-flag', 'wrong-mode']) {
+        reset();
+        if (reason === 'stale-state') state.ts -= 60;
+        if (reason === 'offline') state.channels[0].alive = false;
+        if (reason === 'unverified') state.capabilities['fan.respective.write'].state = 'unknown';
+        if (reason === 'stale-curve') oemCurve.stale = true;
+        if (reason === 'unknown-flag') oemCurve.fan_control_respective = null;
+        if (reason === 'wrong-mode') state.hardware.oem.profile_name = 'Mode2';
+        await poll(); await toggleFanRespective();
+        assert($('fan-respective').disabled && !calls.length && !fanRespectiveBusy && !oemWriting,
+          'respective fan bypassed ' + reason);
+      }
+    });
+    return { passed: cases.length, cases, hardwareWrites: 0 };
+  } finally {
+    ({ lastState, api, poll, lightTimerBusy, lightTimerSubmitted, fanRespectiveBusy,
+      fanSource, oemCurve, oemDraft, oemLoading, oemWriting, curveLoading, oemEpoch, presetBusy } = saved);
+    Object.keys(PENDING).forEach((key) => delete PENDING[key]);
+    Object.assign(PENDING, structuredClone(saved.pending));
+    quickSending.clear(); saved.quickSending.forEach((key) => quickSending.add(key));
+  }
+}
+
 // Offline entry point: node tests/web_interactions.js --desktop
 // Evaluate only desktop/state production code in a minimal DOM; never boot the app,
 // open a browser, access localStorage, or fall back to native fetch.
 if (typeof module !== 'undefined' && require.main === module) {
-  if (process.argv[2] !== '--desktop') throw new Error('Use --desktop for the isolated mock suite');
+  if (!['--desktop', '--devices'].includes(process.argv[2])) {
+    throw new Error('Use --desktop or --devices for the isolated mock suites');
+  }
   const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
   const source = fs.readFileSync(path.resolve(__dirname, '../app/web/app.js'), 'utf8');
   const section = (start, end) => {
@@ -1692,27 +2141,68 @@ if (typeof module !== 'undefined' && require.main === module) {
     if (from < 0 || to < 0) throw new Error('Production section not found: ' + start);
     return source.slice(from, to);
   };
-  const nodes = new Map(['desktop-osd', 'btn-osd-preview', 'desktop-preferences',
-    'desktop-osd-state', 'desktop-osd-feedback'].map((id) => [id, {
-    disabled: false, textContent: '', attributes: {},
+  const makeNodes = (ids) => new Map(ids.map((id) => [id, {
+    disabled: false, textContent: '', innerHTML: '', value: '', attributes: {},
     setAttribute(key, value) { this.attributes[key] = value; },
     getAttribute(key) { return this.attributes[key]; },
     classList: { toggle() {} },
   }]));
-  const sandbox = { console, structuredClone, AbortSignal, AbortController, setTimeout, clearTimeout,
-    fetch() { throw new Error('Real network access forbidden'); },
-    document: { getElementById(id) {
-      if (!nodes.has(id)) throw new Error('Unexpected DOM access: ' + id);
-      return nodes.get(id);
-    } },
-    setText(id, text) { sandbox.document.getElementById(id).textContent = text; },
+  const makeSandbox = (nodes) => {
+    const sandbox = { console, structuredClone, AbortSignal, AbortController, setTimeout, clearTimeout,
+      fetch() { throw new Error('Real network access forbidden'); },
+      document: { getElementById(id) {
+        if (!nodes.has(id)) throw new Error('Unexpected DOM access: ' + id);
+        return nodes.get(id);
+      } },
+      setText(id, text) { sandbox.document.getElementById(id).textContent = text; },
+    };
+    sandbox.window = sandbox;
+    sandbox.$ = sandbox.document.getElementById;
+    return sandbox;
   };
-  sandbox.window = sandbox;
-  const context = vm.createContext(sandbox);
-  vm.runInContext(section('let lastState =', 'let toastTimer =')
-    + section('// ---------- Umi 独立 OSD', 'function showView(')
-    + '\n' + runDesktopPreferencesInteractions.toString(), context);
-  vm.runInContext('runDesktopPreferencesInteractions()', context).then((result) => {
-    console.log(JSON.stringify(result, null, 2));
-  }).catch((error) => { console.error(error); process.exitCode = 1; });
+  const finish = (context, name) => {
+    vm.runInContext(name + '()', context).then((result) => {
+      console.log(JSON.stringify(result, null, 2));
+    }).catch((error) => { console.error(error); process.exitCode = 1; });
+  };
+  if (process.argv[2] === '--devices') {
+    const nodes = makeNodes(['quick-kb', 'quick-win', 'quick-usb', 'quick-boost',
+      'quick-kb-state', 'quick-win-state', 'quick-usb-state', 'quick-boost-state',
+      'quick-device-status', 'quick-feedback', 'light-timer', 'btn-light-timer',
+      'light-timer-feedback', 'fan-respective', 'fan-respective-state',
+      'fan-independent-state', 'fan-respective-feedback']);
+    const sandbox = makeSandbox(nodes);
+    sandbox.META = { battery_mode_labels: {} };
+    sandbox.onOff = (value, on, off) => value == null ? '未知' : value ? on : off;
+    sandbox.esc = (value) => String(value).replace(/[&<>"']/g, (char) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    })[char]);
+    sandbox.toast = () => {};
+    const context = vm.createContext(sandbox);
+    vm.runInContext('let lastState = null, api, poll;\n'
+      + 'let presetBusy = false, lightBusy = false, lightSubmitted = null;\n'
+      + 'let fanSource = "mqtt", oemCurve = null, oemDraft = null;\n'
+      + 'let oemLoading = false, oemWriting = false, curveLoading = false, oemEpoch = 0;\n'
+      + 'function renderOemCurve() { renderFanRespective(); }\n'
+      + section('const PENDING =', '// ---------- 自动探测硬件通道')
+      + section('let lightTimerBusy =', '// 侧边栏分区')
+      + section('let fanRespectiveBusy =', 'let oemDragIndex')
+      + section('const QUICK_SWITCHES =', 'function renderLightbar')
+      + section('function deviceOnline', 'function canOemMode')
+      + section('function currentOemMode', 'const MODE_NAME')
+      + section('function renderLightTimer', 'function renderLighting')
+      + section('function normalizeOemCurve', 'function oemWritable')
+      + section('function fanRespectiveWritable', 'function renderOemCurve')
+      + '\n' + runDeviceSwitchInteractions.toString(), context);
+    finish(context, 'runDeviceSwitchInteractions');
+  } else {
+    const nodes = makeNodes(['desktop-osd', 'btn-osd-preview', 'desktop-preferences',
+      'desktop-osd-state', 'desktop-osd-feedback']);
+    const sandbox = makeSandbox(nodes);
+    const context = vm.createContext(sandbox);
+    vm.runInContext(section('let lastState =', 'let toastTimer =')
+      + section('// ---------- Umi 独立 OSD', 'function showView(')
+      + '\n' + runDesktopPreferencesInteractions.toString(), context);
+    finish(context, 'runDesktopPreferencesInteractions');
+  }
 }

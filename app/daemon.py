@@ -5,13 +5,13 @@ import time
 from app import __version__
 from app.act.channels.base import BATTERY_MODE_LABELS, CAP_LABELS, MODE_LABELS
 from app.act.hardware import Hardware
-from app.act.power import PowerExecutor, active_scheme
+from app.act.power import PowerExecutor, active_scheme, floor_targets
 from app.bench import (Bench, best_of_each_tier, build_coremark, coremark_missing,
                        power_verdict, save_record, set_baseline)
 from app.config import SCHED_PROFILES, SCHEME_LABELS, SCHEMES
 from app.history import History
 from app.paths import install_fingerprint
-from app.policy.scheduler import INTENT_NAMES, TIER_LABELS, Scheduler
+from app.policy.scheduler import TIER_LABELS, Scheduler
 from app.sense.clock import ClockSense
 from app.sense.gpu import GpuSense
 from app.sense.system import SystemSense
@@ -22,6 +22,8 @@ APPLY_COOLDOWN_S = 3.0
 REASSERT_S = 120.0
 BENCH_SETTLE_S = 5.0
 BENCH_COOLDOWN_S = 8.0
+# 守护线程每 1 秒一拍；超过这个间隔说明系统刚睡过一觉，当作唤醒处理。
+WAKE_GAP_S = 15.0
 # 一档大概要多久（两次 zstd + CoreMark + 短任务 + 稳定/降温），只用来估剩余时间。
 # 估错了没关系：ETA 是按「已用时间 ÷ 已完成比例」现场反推的，这个数只当保底。
 BENCH_TIER_EST_S = 38.0
@@ -52,6 +54,17 @@ class Daemon:
         self.wanted_hw_mode = None
         self._last_fan_ts = 0.0
         self._fan_lock_log_ts = 0.0
+        self._last_pl_floor_ts = 0.0
+        self._pl_floor_log_ts = 0.0
+        self._pl_floor_hits = 0
+        self._pl_floor_hold_until = 0.0
+        # 始终保持在造物者模式（OEM 硬件档 turbo）：睡眠唤醒后强制补发、
+        # 平时观察到被服务打回 office 也补发。字段单独放，避免和调度档位互相踩。
+        self._creator_reassert_after = 0.0
+        self._creator_wake_reason = ''
+        self._last_creator_send_ts = 0.0
+        self._creator_log_ts = 0.0
+        self._creator_hits = 0
         self._logged_tier = None
         self.started_at = time.time()
         self._last_tick_ts = self.started_at
@@ -113,6 +126,10 @@ class Daemon:
     # ---------- 单拍 ----------
     def tick(self):
         now = time.time()
+        gap = now - self._last_tick_ts
+        if self._last_applied_tier is not None and gap > WAKE_GAP_S:
+            # --no-tray 或托盘没收到电源广播时的兜底：节拍被睡眠掐断过就是刚醒。
+            self._handle_resume(now, '节拍中断 %.0f 秒' % gap)
         snap = self.sense.tick()
         temp, zones = self.thermal.read()
         snap['cpu_temp'] = temp
@@ -142,6 +159,7 @@ class Daemon:
 
         self._hardware_follow(tier, snap, now)
         self._fan_follow(tier, now)
+        self._pl_floor(tier, now)
         self._state_store(snap, decision, tier, now)
 
     def _log_tier_change(self, decision, tier, snap, now):
@@ -226,6 +244,92 @@ class Daemon:
         if state.get('mode') and self.wanted_hw_mode:
             hw.guard_sleep_downshift(state['mode'], snap.get('idle_s') or 0.0,
                                      self.wanted_hw_mode)
+        self._keep_creator_mode(now, state)
+
+    def _keep_creator_mode(self, now, state=None):
+        """始终保持在造物者模式（GCUBridge 的 OEM turbo 硬件档）。
+
+        用户实测：电脑睡眠后一激活屏幕，Creator Center 的造物者模式就会自动关闭，
+        服务把 OEM 档位重灌回 Office，PL1 落到 10W，整机卡到没法用。
+        这里做两件事：
+          1) 唤醒事件（电源广播 / 解锁 / 节拍中断）到点后强制补发 turbo，
+             哪怕缓存读数还停在睡眠前的 turbo；
+          2) 平时只要观察到 OEM 档位不是 turbo 也补发。
+        两次补发之间留冷却（默认 60 秒），盖住档位命令约 24~26 秒的生效延迟，
+        避免看着旧读数反复下发。
+        """
+        if not self.cfg.get('hardware', 'keep_creator_mode', default=True):
+            return False
+        caps = self.hw.capability_map()
+        if caps.get('mode.write', {}).get('state') != 'verified':
+            return False
+        if state is None:
+            state = self.hw.snapshot()
+        cooldown = float(self.cfg.get('hardware', 'creator_mode_cooldown_s',
+                                       default=60.0) or 60.0)
+        last = getattr(self, '_last_creator_send_ts', 0.0)
+        due = getattr(self, '_creator_reassert_after', 0.0)
+        if due:
+            if now < due:
+                return False
+            # 睡眠唤醒是确定事件，不受平时冷却限制：哪怕睡前刚补发过，
+            # 醒来也要再确认一次，避免被服务的唤醒重灌盖回 Office。
+            why = '唤醒后保持造物者模式（%s）' % (getattr(self, '_creator_wake_reason', '')
+                                              or '系统唤醒')
+        else:
+            if last and now - last < cooldown:
+                return False
+            mode = state.get('mode')
+            if mode in ('office', 'balance'):
+                why = '检测到造物者模式被关闭（OEM 档位=%s）' % mode
+            elif mode in (None, 'unknown') and state.get('hw_mode') == 'eco':
+                why = '检测到造物者模式被关闭（EC 档位=省电）'
+            else:
+                return False
+        ok, detail = self.hw.set_mode('turbo', reason=why)
+        if ok:
+            self._last_creator_send_ts = now
+            self._creator_reassert_after = 0.0
+            self._creator_hits = getattr(self, '_creator_hits', 0) + 1
+            self.log.info('[造物者] %s，已重发开启指令（第 %d 次）：%s' % (
+                why, self._creator_hits, detail))
+            if hasattr(self.hw, 'refresh_status'):
+                self.hw.refresh_status()
+        elif due:
+            # 发送失败（服务暂时没连上等）别每拍都重试，10 秒后再来；任务本身保留。
+            self._creator_reassert_after = now + 10.0
+            if now - getattr(self, '_creator_log_ts', 0.0) >= 60:
+                self._creator_log_ts = now
+                self.log.warn('[造物者] 补发开启指令失败：%s' % detail)
+        return ok
+
+    def _arm_creator_reassert(self, now, why):
+        """叫醒/解锁后安排一次造物者模式补发，并压住服务重灌档位造成的假按键提示。"""
+        delay = max(0.0, float(self.cfg.get('hardware', 'creator_mode_wake_delay_s',
+                                            default=5.0) or 0.0))
+        due = now + delay
+        cur = getattr(self, '_creator_reassert_after', 0.0)
+        self._creator_reassert_after = min(cur, due) if cur else due
+        self._creator_wake_reason = why
+        if hasattr(self.hw, 'expect_wake_reset'):
+            try:
+                self.hw.expect_wake_reset()
+            except Exception as exc:                       # noqa: BLE001
+                self.log.warn('[造物者] 唤醒回声窗口设置失败（忽略）：%r' % (exc,))
+        if hasattr(self.hw, 'refresh_status'):
+            try:
+                self.hw.refresh_status()
+            except Exception as exc:                       # noqa: BLE001
+                self.log.warn('[造物者] 刷新 OEM 状态失败（忽略）：%r' % (exc,))
+        return due
+
+    def _handle_resume(self, now, why):
+        """系统刚从睡眠/息屏中回来：续上亮屏缓冲，并安排恢复造物者模式。"""
+        buf = float(self.cfg.get('scheduler', 'resume_buffer_s', default=15.0))
+        self.sched.resume_until = max(self.sched.resume_until, now + buf)
+        self._arm_creator_reassert(now, why)
+        self.log.info('[会话] %s：接下来 %.0f 秒不掉档，并准备恢复造物者模式' % (why, buf))
+        return True
 
     def _fan_follow(self, tier, now):
         """风扇模式跟随档位：省电/均衡/流畅用自动，性能档加强散热。
@@ -270,6 +374,83 @@ class Daemon:
                 TIER_LABELS.get(tier, tier), want, detail))
         else:
             self.log.warn('[风扇] 跟随失败：%s' % detail)
+
+    def _pl_floor(self, tier, now):
+        """PL1 底线守护：OEM 服务空闲/电源切换/启动后会把 PL1 压回 10 W（甚至 0 W）。
+
+        实测 2026-12-01 22:51 压到 0 W 后挂了 63 分钟，机器卡到没法用。
+        这里只做一件事：当前档不是省电、也没在温度保护里时，把低于底线的 PL1
+        通过唯一受支持的 SET_OPERATING_MODE_DETAIL 补回去（约 2 秒生效）。
+        eco 不抢是故意的：那是调度器或用户主动选的省电，守护不该把它顶掉。
+        """
+        floor = int(self.cfg.get('power', 'pl1_floor_w', default=0) or 0)
+        if floor <= 0 or tier == 'eco' or self.sched.throttle:
+            return
+        if now < self._pl_floor_hold_until:
+            return
+        cooldown = float(self.cfg.get('power', 'pl_floor_cooldown_s', default=30.0))
+        if now - self._last_pl_floor_ts < cooldown:
+            return
+        if not self.cfg.get('hardware', 'ec', 'allow_write', default=False):
+            return
+        # 底线值先夹进 OEM 自己报的范围：越界写会被护栏拒掉，守护就永远补不回去
+        lim = self.hw.pl_limits() or {}
+        floor = self._floor_bound(floor, lim, 'pl1')
+        if floor is None:
+            if now - self._pl_floor_log_ts >= 300:
+                self._pl_floor_log_ts = now
+                self.log.warn('[功耗] 拿不到 OEM 报的 PL1 边界，底线守护暂不发')
+            return
+        pl2_cfg = int(self.cfg.get('power', 'pl2_floor_w', default=0) or 0)
+        pl2_floor = self._floor_bound(pl2_cfg or floor, lim, 'pl2') or 0
+        if pl2_floor and floor > pl2_floor:
+            # 本机 PL2 上限可能比 PL1 低（有的固件报 60）；PL1 跟着降到同一水平，
+            # 否则发出去的是 PL1>PL2 的墙，OLS/服务端行为都不确定
+            floor = pl2_floor
+        state = self.hw.snapshot()
+        plan = floor_targets(state.get('pl1_setting'), state.get('pl2_setting'),
+                             state.get('pl4_setting'), floor, pl2_floor)
+        if plan is None:
+            # EC 没报到就退到 MQTT 的读数（EC 直读要管理员，MQTT 通道不一定需要）
+            plan = floor_targets(state.get('pl1'), state.get('pl2'), None,
+                                 floor, pl2_floor)
+        if not plan:
+            return
+        # 守不住下限的通道就别带 PL2/PL4，免得整条命令被护栏拒掉
+        if 'PL2' in plan and lim.get('pl2_max') is None:
+            plan.pop('PL2')
+        if 'PL4' in plan and lim.get('pl4_max') is None:
+            plan.pop('PL4')
+        self._last_pl_floor_ts = now
+        ok, detail = self.hw.set_power_limits(
+            pl1=plan.get('PL1'), pl2=plan.get('PL2'), pl4=plan.get('PL4'))
+        cur1 = state.get('pl1_setting')
+        if cur1 is None:
+            cur1 = state.get('pl1')
+        if ok:
+            self._pl_floor_hits += 1
+            if now - self._pl_floor_log_ts >= 300:
+                self._pl_floor_log_ts = now
+                self.log.info('[功耗] PL1=%sW 低于底线 %dW，已补回（第 %d 次）：%s' % (
+                    cur1, floor, self._pl_floor_hits, detail))
+        elif now - self._pl_floor_log_ts >= 60:
+            self._pl_floor_log_ts = now
+            self.log.warn('[功耗] 补 PL1 失败：%s' % detail)
+
+    @staticmethod
+    def _floor_bound(value, lim, prefix):
+        """把底线夹进 OEM 报的范围；上限都不知道就返回 None（不盲写）。"""
+        hi = lim.get(prefix + '_max')
+        if hi is None:
+            return None
+        lo = lim.get(prefix + '_min')
+        if lo is not None:
+            value = max(value, lo)
+        return min(value, hi)
+
+    def note_manual_power_limits(self, hold_s=600.0):
+        """人在面板上手写临时功耗墙时让路：别让底线守护立刻把人设的值盖回去。"""
+        self._pl_floor_hold_until = time.time() + float(hold_s)
 
     # ---------- 对外状态 ----------
     def _state_store(self, snap, decision, tier, now):
@@ -395,23 +576,18 @@ class Daemon:
                 self.log.warn('[OSD] 弹提示失败（忽略）：%r' % (exc,))
 
     def on_fan_key(self, old, new):
-        """实体「造物者模式」键：用户眼里它就是模式键，那就让它真的切模式。
+        """观察到档位字节变了：只提示，不再跟着改控制意图。
 
-        2026-09-30 全表观察（notes/hardware-channels.md 6.2）证实这个键是硬件模式总开关：风扇字节
-        0x10 ↔ 0xA0 的同时 PL1_SETTING_VALUE 75 ↔ 10、风扇 PWM 表、TGP 一起换。
-        所以三态要如实翻译成意图：全亮=锁定性能、半亮=自适应、不亮=锁定省电。
-        上一版把「不亮」当成「只接管风扇、电源不变」，面板照旧显示自适应，
-        用户看到的状态和机器实际跑的档对不上。
+        `0x0751` 是 GCUService 的**输出**（按键、MQTT 档位命令、电源切换、开机都会写它），
+        不是「有人按键」的唯一证据。2026-12-06 的日志里服务空闲后自己降到 office，
+        面板却把这次回写当成按键，把意图锁成省电，eco 档再把最大处理器状态压到 85%
+        （约 1.96 GHz）——人回来时电脑卡得没法用。
+        现在控制意图只由面板按钮修改；硬件档变化照实提示，档位显示也不撒谎。
         """
         flag = self.hw.ec.fan_flag_name(new)
-        intent = fankey.key_intent(flag)
-        if intent:
-            ok, _ = self.set_intent(intent, announce=False)
-            if not ok:
-                return
-            self.log.info('[实体键] 风扇字节 %s → %s，控制意图跟着切到 %s'
-                          % (old, new, INTENT_NAMES.get(intent, intent)))
-        self._osd(*fankey.key_text(flag))
+        self.log.info('[硬件] 观察到档位字节 %s → %s（意图保持 %s）'
+                      % (old, flag, self.cfg.get('intent')))
+        self._osd(*fankey.fan_text(flag))
 
     def set_sched_profile(self, name):
         """调度性格：安静 / 标准 / 性能。给用户的「一个按钮」，
@@ -453,13 +629,11 @@ class Daemon:
         一到位就直接续上缓冲窗口，档位不会在用户动手前掉下去。
         """
         now = time.time()
+        if kind in ('unlock', 'resume'):
+            return self._handle_resume(now, '解锁' if kind == 'unlock' else '睡眠唤醒')
         if kind != 'unlock':
-            self.log.info('[会话] 锁定/切走：接下来档位只按负载和温度走')
+            self.log.info('[会话] 锁定/休眠：接下来档位只按负载和温度走')
             return False
-        buf = float(self.cfg.get('scheduler', 'resume_buffer_s', default=15.0))
-        self.sched.resume_until = max(self.sched.resume_until, now + buf)
-        self.log.info('[会话] 解锁：接下来 %.0f 秒不掉档' % buf)
-        return True
 
     def set_mode_now(self, mode):
         """直接下发硬件档位（不改编排意图）。
@@ -472,6 +646,9 @@ class Daemon:
                                       on_applied=lambda: self.on_mode_applied(mode))
         if ok:
             self.wanted_hw_mode = mode
+            # 人手动点过档位就重置造物者补发计时，避免和这条还没生效的命令打架。
+            self._last_creator_send_ts = time.time()
+            self._creator_reassert_after = 0.0
             self._osd(*fankey.mode_send_text(mode))
             # 网页上的 toast 也说一句延迟：用户点完可能只看浏览器，不在屏幕前等那条 OSD
             return True, '%s（约 %d 秒后生效，期间别重复点）' % (detail, fankey.MODE_DELAY_S)

@@ -8,6 +8,7 @@ import ast
 import contextlib
 import io
 import json
+import ntpath
 import os
 import socket
 import subprocess
@@ -19,7 +20,7 @@ from unittest.mock import Mock, MagicMock, mock_open, patch
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from app import paths
+from app import oem_paths, paths
 from app.config import DEFAULTS
 
 
@@ -53,7 +54,7 @@ def isolated_module(relative):
             if all(a.name.split('.')[0] in safe_imports for a in node.names):
                 body.append(node)
         elif isinstance(node, ast.ImportFrom):
-            if node.module == 'app.paths':
+            if node.module in ('app.paths', 'app.oem_paths'):
                 body.append(node)
         elif isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.Assign)):
             body.append(node)
@@ -379,29 +380,81 @@ class MqttToolTests(SafeTest):
 
 
 class RuntimePathTests(SafeTest):
+    def setUp(self):
+        super().setUp()
+        self.registry = self.enterContext(patch.object(oem_paths, 'read_service_image_path', return_value=None))
+        self.enterContext(patch('os.path.isfile', side_effect=forbidden))
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+
     def test_oem_candidates_use_environment_and_explicit_path_first(self):
         module = TOOLS['gen_ec_map']
         env = {'ProgramW6432': 'D:/Program Files', 'ProgramFiles': 'E:/Apps',
                'ProgramFiles(x86)': 'F:/Apps (x86)'}
         with patch.dict(os.environ, env, clear=True):
             candidates = module.gcu_candidates()
-            self.assertEqual(len(candidates), 3)
-            for candidate, root in zip(candidates, env.values()):
-                self.assertEqual(candidate, os.path.join(root, 'OEM', 'CreatorCenter',
-                                                         'UniwillService', 'MyControlCenter', 'GCUService.exe'))
-            with patch('os.path.exists', return_value=True) as exists:
+            expected = [ntpath.normpath(ntpath.join(root, 'OEM', center, service,
+                                                  'MyControlCenter', 'GCUService.exe'))
+                        for root in env.values()
+                        for center, service in (('CreatorCenter', 'UniwillService'),
+                                                ('机械革命控制中心', 'AiStoneService'))]
+            self.assertEqual(candidates, expected)
+            self.registry.reset_mock()
+            with patch('os.path.isfile', return_value=True) as is_file:
                 self.assertEqual(module.find_gcu('G:/OEM/GCUService.exe'), 'G:/OEM/GCUService.exe')
-                exists.assert_called_once_with('G:/OEM/GCUService.exe')
-            with patch('os.path.exists', side_effect=lambda p: p == candidates[-1]):
+                is_file.assert_called_once_with('G:/OEM/GCUService.exe')
+                self.registry.assert_not_called()
+            with patch('os.path.isfile', side_effect=lambda p: p == candidates[-1]):
                 self.assertEqual(module.find_gcu(), candidates[-1])
-        with patch.dict(os.environ, {}, clear=True), patch('os.path.exists', side_effect=forbidden):
-            self.assertEqual(module.gcu_candidates(), [])
-            self.assertIsNone(module.find_gcu())
+        self.assertEqual(module.gcu_candidates(), [])
+        self.assertIsNone(module.find_gcu())
 
     def test_duplicate_programfiles_roots_are_not_repeated(self):
         module = TOOLS['gen_ec_map']
-        with patch.dict(os.environ, {'ProgramW6432': 'D:/Apps', 'ProgramFiles': 'D:/Apps'}, clear=True):
-            self.assertEqual(len(module.gcu_candidates()), 1)
+        with patch.dict(os.environ, {'ProgramW6432': 'D:/Apps', 'ProgramFiles': 'd:/APPS/'}, clear=True):
+            self.assertEqual(len(module.gcu_candidates()), 2)
+
+    def test_service_precedes_other_installs_and_missing_explicit_falls_back(self):
+        module = TOOLS['gen_ec_map']
+        self.registry.return_value = r'"D:\Registered OEM\GCUBridge.exe" --service'
+        registered = r'D:\Registered OEM\MyControlCenter\GCUService.exe'
+        with patch.dict(os.environ, {'ProgramFiles': 'E:/Apps'}, clear=True), \
+                patch('os.path.isfile', side_effect=lambda path: path != 'missing.exe'):
+            self.assertEqual(module.gcu_candidates(), [registered])
+            self.assertEqual(module.find_gcu('missing.exe'), registered)
+
+    def test_unusable_explicit_and_inaccessible_candidates_are_skipped(self):
+        module = TOOLS['gen_ec_map']
+        with patch.dict(os.environ, {'ProgramFiles': 'E:/Apps'}, clear=True):
+            candidates = module.gcu_candidates()
+            for error in (PermissionError, OSError):
+                with patch('os.path.isfile', side_effect=[error(), error(), True]):
+                    self.assertEqual(module.find_gcu('explicit.exe'), candidates[1])
+            with patch('os.path.isfile', return_value=False):
+                self.assertIsNone(module.find_gcu('directory'))
+
+    def test_cli_output_does_not_print_paths_or_exception_details(self):
+        module = TOOLS['gen_ec_map']
+        private = 'Z:/Synthetic Private/OEM/GCUService.exe'
+        with patch.object(module, 'find_gcu', return_value=None):
+            self.assertEqual(module.main([private]), 1)
+        with patch.object(module, 'find_gcu', return_value=private), \
+                patch.object(module, 'build', side_effect=OSError(private)):
+            self.assertEqual(module.main([]), 1)
+        table = {'registers': {}, 'mode_values': {}, 'enums': {}, 'ioctls': {}}
+        with patch.object(module, 'find_gcu', return_value=private), \
+                patch.object(module, 'build', return_value=table), \
+                patch.object(module, 'data_path', return_value=private + '.json'), \
+                patch('builtins.open', mock_open()):
+            self.assertEqual(module.main([]), 0)
+        for error in (PermissionError, OSError):
+            with patch.object(module, 'find_gcu', return_value=private), \
+                    patch.object(module, 'build', return_value=table), \
+                    patch.object(module, 'data_path', return_value=private + '.json'), \
+                    patch('builtins.open', side_effect=error(private)):
+                self.assertEqual(module.main([]), 1)
+        self.assertNotIn('Synthetic Private', sys.stdout.getvalue())
+        self.assertNotIn('Z:', sys.stdout.getvalue())
+        self.assertNotIn('Synthetic Private', sys.stderr.getvalue())
 
     def test_coremark_uses_current_interpreter_without_building(self):
         proc = types.SimpleNamespace(returncode=0, stdout='mock built', stderr='')

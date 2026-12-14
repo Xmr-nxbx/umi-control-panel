@@ -536,6 +536,12 @@ input[type=range]::-moz-range-thumb { width: 14px; height: 14px; border: 2px sol
 .preset-card .preset-name { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: var(--text-lead); font-weight: 600; }
 .preset-card .preset-name small { color: var(--dim); font-size: var(--text-xs); font-weight: 400; }
 .preset-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.preset-import { margin-top: var(--space-5); padding: var(--space-5); background: var(--color-accent-soft); border: 1px solid var(--color-accent-border); border-radius: var(--radius-md); }
+.preset-import h3 { margin-bottom: var(--space-2); font-size: var(--text-lead); }
+.preset-import-list { display: grid; gap: var(--space-3); max-height: 280px; overflow-y: auto; margin: var(--space-4) 0; }
+.preset-import-item { display: grid; gap: var(--space-2); padding: var(--space-3); background: var(--panel); border-radius: var(--radius-sm); }
+.preset-import-item strong { overflow-wrap: anywhere; }
+.preset-file-help { margin-top: var(--space-3); color: var(--dim); font-size: var(--text-sm); }
 .chip.cyan { color: var(--cyan); border-color: var(--color-accent-border); background: var(--color-accent-soft); }
 .chip.purple, .chip.amber { color: var(--dim); }
 .preset-card .btn-row { margin-top: 4px; }

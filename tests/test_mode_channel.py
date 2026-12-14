@@ -104,11 +104,13 @@ def t_cap_verified():
     assert 'MODE_VERIFIED' in src, '清单没按已验证档位过滤'
 
 
-@case('前端不许再硬编码档位清单')
+@case('前端可操作档位取自后端，不把文件格式校验当作设备能力')
 def t_frontend_no_hardcoded_modes():
     js = io.open(os.path.join(ROOT, 'app', 'web', 'app.js'), encoding='utf-8').read()
-    assert "['office', 'balance', 'turbo']" not in js, '前端还在自己列档位'
-    assert 'mode_options' in js, '前端没改用后端给的档位清单'
+    schema = js[js.index('function validatePresetContent('):js.index('function presetContent(')]
+    assert "['office', 'balance', 'turbo']" not in js.replace(schema, ''), '前端还在自己列可操作档位'
+    capability = js.split('function canOemMode(', 1)[1].split('\nfunction ', 1)[0]
+    assert 'mode_options' in capability and 'option.id === mode' in capability, '可写档位未按后端清单过滤'
 
 
 @case('档位字节只用来读回模式，认不出来的不猜')
@@ -272,6 +274,33 @@ def _stub(echo_left):
             self.took.append(who)
 
     return _Stub()
+
+
+@case('服务回写档位字节不许再改控制意图（12-06 空闲掉 office 的根子）')
+def t_external_fan_byte_keeps_intent():
+    from app.daemon import Daemon
+
+    class _Cfg:
+        def get(self, *keys, **kw):
+            return 'turbo' if keys == ('intent',) else kw.get('default')
+
+    class _Ec:
+        def fan_flag_name(self, v):
+            return 'Turbo_Mode' if v == 0x10 else 'Normal_Mode'
+
+    class _Log:
+        def info(self, *_a, **_k):
+            pass
+
+    d = Daemon.__new__(Daemon)
+    d.cfg = _Cfg()
+    d.hw = type('H', (), {'ec': _Ec()})()
+    d.log = _Log()
+    d._osd = lambda *a: None
+    called = []
+    d.set_intent = lambda *a, **k: called.append((a, k)) or (True, '')
+    Daemon.on_fan_key(d, 0xA0, 0x10)
+    assert not called, '外部回写档位字节又把控制意图改了：%r' % (called,)
 
 
 def main():

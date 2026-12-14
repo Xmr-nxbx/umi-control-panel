@@ -30,15 +30,15 @@
 |---|---|---|---|
 | `GETSTATUS` | 无 | 回 `Fan/Status`；只有问这个主题才回，问 `Setting/Control` 问不到 | 只读，已在用 |
 | `DEFAULT` | 无 | `UserSet_Default`：恢复默认档/表，会重灌 EC 表 | 写，不接 |
-| `FAN_BOOST_ON/OFF` | 无 | 只改 `0x0751` bit6，不重写表 | 写，未验证 |
+| `FAN_BOOST_ON/OFF` | 无 | 只改 `0x0751` bit6，不重写表 | 已接，`fan.boost` verified（2026-11-07） |
 | `OPERATING_GAMING_MODE` | `ProfileIndex`(可选 0-4) | 切档；会写 NVRAM `PowerMode`、重灌表、改 PL | 已接，`mode.write` verified |
 | `OPERATING_OFFICE_MODE` | 同上 | 同上 | 已接 |
 | `OPERATING_TURBO_MODE` | 同上 | 同上 | 已接 |
 | `SET_OPERATING_MODE_DETAIL` | PL1/PL2/PL4/TccOffset/GPU 偏移/TGP/DynamicBoost/FanSwitchSpeed | 改当前档的细节 | 已接 PL1/PL2/PL4（`power_limit.write` verified）；TCC 与风扇切换速度 2026-10-20 已接并做可逆验证 |
 | `RESTORE_OPERATING_MODE_DETAIL` | 无 | 恢复当前档细节 | 写，不接 |
-| `GET_FAN_SPEED_CURVE_SETTING` | 无 | 把**内存里当前表**发到 `Fan/Table` | 只读，准备接 |
-| `SET_FAN_SPEED_CURVE_SETTING` | `Name`+`Type`+`T0..T15` | 改占空、落盘 JSON、直接写 EC 表 | #46 的目标，验证前不点亮 |
-| `SET_FAN_CONTROL_RESPECTIVE` | `Name`+`FanControlRespective`(bool) | CPU/GPU 风扇是否独立控制 | 写，未验证 |
+| `GET_FAN_SPEED_CURVE_SETTING` | 无 | 把**内存里当前表**发到 `Fan/Table` | 只读，已接 |
+| `SET_FAN_SPEED_CURVE_SETTING` | `Name`+`Type`+`T0..T15` | 改占空、落盘 JSON、直接写 EC 表 | 已接，`fan.curve.write` verified（2026-10-20） |
+| `SET_FAN_CONTROL_RESPECTIVE` | `Name`+`FanControlRespective`(bool) | CPU/GPU 风扇是否独立控制 | 已接，`fan.respective.write` verified（2026-11-07） |
 | `RESTORE_FAN_SPEED_CURVE_SETTING` | `Name`+`Type` | 用**出厂默认表**覆盖该表（不是"撤销上一次"） | 写，不接 |
 | `RESTORE_FAN_SPEED_CURVE_SETTING_ALL` | 无 | 15 张表全部回默认 | 写，不接 |
 | `SET_DEFAULT_NOTIFY_OFF` | 无 | 关"恢复默认"提示 | 写，不接 |
@@ -171,6 +171,30 @@ CPU:[{ID,UpT,DownT,Duty} ×16], GPU:[... ×16]}`（`FanTable1p5.cs:3-57`）。
   没有状态回声，做不了「下发→回读→还原」的自动判据，所以灯条灯效仍未做写入。
   `SetAurora`/`SetColor`/`SetLightingLevel` 等仍是只读研究结论。
 
+### 4.5 设备开关批次（2026-11-07 可逆验证）
+
+默认只读、加 `--write` 才真写的 `tools/device_switches_test.py` 一次验证五项；
+真写前先停面板，结束后恢复。每项都走「基线 → 翻转 → MQTT + EC 独立回读 → 还原 → 再回读」，
+任一项还原失败就停止后续测试。
+
+| 功能 | 实测往返 | 结论与面板入口 |
+|---|---|---|
+| USB 关机充电 | MQTT False→True→False；EC `0x0767`：`0x00→0x10→0x00` | `usb_charger.write` verified；快速开关 `POST /api/usb-charger` |
+| 灯效休眠 | `CloseTimer` 0→10800→0 秒 | `lighting.timer.write` verified；灯光页 `POST /api/lighting-timer` |
+| CPU/GPU 分风扇 | `FanControlRespective` True→False→True；EC `0x07C5`：`0x80→0x00→0x80` | `fan.respective.write` verified；风扇高级设置 `POST /api/fan-respective` |
+| 风扇强冷 | `FanBoostEnable` 0→1→0；EC `0x0751`：`0x10→0x50→0x10`，强冷约 8 秒后还原 | `fan.boost` verified；快速开关 `POST /api/fan-boost` |
+| 触摸板 | MQTT True→False→True；EC `0x07AE` 始终 `0x00`，bit6 未落位 | 无法证明硬件生效，`touchpad.write` 保持 unknown，变化写入拒绝 |
+
+- 灯效休眠报文字段叫 `Mins`，但 OEM 实际按**秒**使用；接口只接受 0（关闭）和官方档位
+  `(10, 15, 20, 30, 45, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 10800)`。
+- 分风扇和风扇曲线一样，`FAN_SafetyProtect != 0` 时 OEM 会静默忽略，因此置位时提前拒发；
+  写后只更新 `Fan/Table` 的分风扇标志，不覆盖用户正在编辑的曲线草稿。
+- 强冷写 `0x0751` bit6，这个字节也被实体「造物者模式」键监听。面板只有真实变化且成功后才登记
+  `expect_fan_key_change`；推导硬件模式前屏蔽 bit6，所以 `0x50/0x40/0xE0` 仍分别对应
+  性能/自适应/省电，不会制造假 OSD 或 900 秒按键优先锁。
+- 五项都有专用 HTTP 参数校验；通用 `/api/action` 对这些动作返回 409，不能绕过值域、
+  高温保护和硬件回声。前端对慢回读统一显示「已下发 / 已生效」，未确认时不冒充成功。
+
 ## 5. 红线：看到也不要接
 
 | 功能 | 为什么 |
@@ -198,4 +222,6 @@ CPU:[{ID,UpT,DownT,Duty} ×16], GPU:[... ×16]}`（`FanTable1p5.cs:3-57`）。
    TCC 0/5 往返验证，面板 OEM 卡片有输入框与开关按钮）。
 5. ~~键盘灯效 `SetEffectALL`~~（2026-10-20 完成：Creator Center 抓包定契约，
    呼吸→波浪→呼吸可逆验证，面板新增「键盘灯效」卡）。
-6. 灯条灯效：等可靠的 `HidLightbar/Status` 状态回声（或机主肉眼确认）再做。
+6. ~~设备开关批次~~（2026-11-07 完成：USB 关机充电、风扇强冷、分风扇、灯效休眠四项
+   可逆验证并接入面板；触摸板因 EC 未落位继续锁定，见 4.5）。
+7. 灯条灯效：等可靠的 `HidLightbar/Status` 状态回声（或机主肉眼确认）再做。

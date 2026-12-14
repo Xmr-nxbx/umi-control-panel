@@ -115,10 +115,30 @@ DEFAULTS = {
         # 自适应时是否联动硬件档（perf/eco 边界）
         'sync_ec_mode': False,
         'ec_mode_map': {'perf': 'turbo', 'eco': 'office'},
+        # 始终保持在造物者模式（OEM 硬件档 turbo，GCUBridge 的 OPERATING_TURBO_MODE）。
+        # 睡眠唤醒/锁屏解锁/服务空闲重灌都可能把 OEM 硬件档打回 Office，
+        # 此时功耗墙 PL1 会掉到 10W，整机卡顿。开启后只要观察到档位不是 turbo
+        # 就自动补发开启指令；唤醒事件还会额外强制补发一次（哪怕旧读数还写着 turbo）。
+        'keep_creator_mode': True,
+        # 唤醒后等一会儿再发：GCUService 醒来时自己也会 Init 重灌一次默认档，
+        # 发太早会被它盖回去。
+        'creator_mode_wake_delay_s': 5.0,
+        # 两次补发之间的冷却：档位命令实测约 24~26 秒才生效，
+        # 冷却必须盖住这段延迟，否则会看着旧读数反复重发。
+        'creator_mode_cooldown_s': 60.0,
     },
     'power': {
         'restore_on_exit': True,
         'watchdog_external_change': True,
+        # 功耗墙底线（W）：>0 时启用。GCUService 在空闲/电源切换/启动后会按它自己
+        # 存的档位重刷 PL，PL1 会掉到 10 W 甚至 0 W（2026-12-01 22:51 实测挂了 63 分钟）。
+        # 面板在性能/均衡档时发现 PL1 低于底线，就走 SET_OPERATING_MODE_DETAIL 补回去；
+        # eco（主动省电 / 锁定省电）和温度保护中不抢。
+        'pl1_floor_w': 0,
+        # PL2 不能低于 PL1；0 表示跟 pl1_floor_w 同值。只有当前 PL2 不足时才发。
+        'pl2_floor_w': 0,
+        # 两次补墙之间的冷却，避免服务重刷时把日志刷爆。
+        'pl_floor_cooldown_s': 30.0,
     },
 }
 

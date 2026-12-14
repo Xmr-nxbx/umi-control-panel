@@ -55,6 +55,10 @@ WM_WTSSESSION_CHANGE = 0x02B1      # 会话锁定/解锁：Windows 会主动通�
 WTS_SESSION_LOCK = 7
 WTS_SESSION_UNLOCK = 8
 NOTIFY_FOR_THIS_SESSION = 0
+WM_POWERBROADCAST = 0x0218         # 睡眠/唤醒广播：进入睡眠再亮屏时造物者模式会被服务重置
+PBT_APMSUSPEND = 0x0004
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
 TPM_RETURNCMD = 0x0100
 TPM_RIGHTBUTTON = 0x0002
 MF_STRING = 0x0000
@@ -295,6 +299,16 @@ class Tray:
                 self._session_event('unlock')
             elif wparam == WTS_SESSION_LOCK:
                 self._session_event('lock')
+            return 0
+        if msg == WM_POWERBROADCAST:
+            # 睡眠唤醒后 GCUService 会按它自己的 Init 重灌默认档，把造物者模式关掉。
+            # 这里只负责把「系统刚醒」这个确定信号转给 daemon，补发 turbo 由它做。
+            if wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
+                self._session_event('resume')
+                return 1                   # 已处理：允许系统继续后续恢复流程
+            elif wparam == PBT_APMSUSPEND:
+                self._session_event('suspend')
+                return 1
             return 0
         if msg == WM_TRAY:
             if lparam == WM_LBUTTONUP or lparam == WM_LBUTTONDBLCLK:

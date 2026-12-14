@@ -1,12 +1,9 @@
 # -*- coding: utf-8 -*-
 import json
-import os
 from pathlib import Path
 
-DEFAULT_TABLE_DIR = (
-    Path(os.environ.get('ProgramW6432') or os.environ.get('ProgramFiles') or 'C:/Program Files')
-    / 'OEM' / 'CreatorCenter' / 'UniwillService' / 'MyControlCenter' / 'UserFanTables'
-)
+from app.oem_paths import find_oem_root
+
 _DEFAULT_NAMES = {
     'M%dT%d' % (index, slot): 'DefaultFanTable_' + mode
     for index, mode in enumerate(('Gaming', 'Office', 'Turbo'), 1)
@@ -55,8 +52,11 @@ def load_fan_defaults(name):
         return {'ok': False, 'reason': '非法风扇表名，仅允许 M1T1..M3T5 共 15 个槽位'}
     default_name = _DEFAULT_NAMES[name]
     source = default_name + '.json'
+    root = find_oem_root()
+    if root is None:
+        return {'ok': False, 'reason': '未找到本机 OEM 默认风扇表'}
     try:
-        with (DEFAULT_TABLE_DIR / source).open('rb') as stream:
+        with (Path(root) / 'UserFanTables' / source).open('rb') as stream:
             raw = stream.read(_MAX_BYTES + 1)
     except FileNotFoundError:
         return {'ok': False, 'reason': '未找到本机 OEM 默认风扇表'}

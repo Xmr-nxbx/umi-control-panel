@@ -16,6 +16,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from app.oem_paths import gcu_candidates  # noqa: E402
 from app.paths import data_path  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -30,17 +31,20 @@ ENUM_TYPES = ('Define.ECSpec+MyFanCTLByteFlag', 'Define.ECSpec+MyFan2SpeedByteFl
               'Define.ProjectID', 'Define.PowerPlan')
 
 
-def gcu_candidates():
-    roots = dict.fromkeys(os.environ.get(key) for key in
-                         ('ProgramW6432', 'ProgramFiles', 'ProgramFiles(x86)'))
-    return [os.path.join(root, 'OEM', 'CreatorCenter', 'UniwillService',
-                        'MyControlCenter', 'GCUService.exe') for root in roots if root]
-
-
 def find_gcu(explicit=None):
-    for p in ([explicit] if explicit else []) + gcu_candidates():
-        if p and os.path.exists(p):
-            return p
+    # Do not consult the service registry at all when the CLI file is usable.
+    if explicit:
+        try:
+            if os.path.isfile(explicit):
+                return explicit
+        except OSError:
+            pass
+    for candidate in gcu_candidates():
+        try:
+            if os.path.isfile(candidate):
+                return candidate
+        except OSError:
+            continue
     return None
 
 
@@ -84,20 +88,24 @@ def build(gcu):
 def main(argv):
     gcu = find_gcu(argv[0] if argv else None)
     if not gcu:
-        print('找不到 GCUService.exe（Creator Center 的服务端）。')
-        print('已找过：%s' % '；'.join(([argv[0]] if argv else []) + gcu_candidates()))
+        print('找不到 GCUService.exe（OEM 控制中心的服务端）。')
+        print('已检查服务注册位置和标准安装目录。')
         print('可以用参数指定完整路径后重试。')
         return 1
-    print('来源：%s' % gcu)
+    print('已找到 OEM 服务文件。')
     try:
         table = build(gcu)
-    except Exception as exc:                            # noqa: BLE001
-        print('[失败] 生成寄存器表出错：%r' % (exc,))
+    except Exception:                                   # noqa: BLE001
+        print('[失败] 生成寄存器表出错。')
         return 1
     path = data_path(OUT_NAME)
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(table, f, ensure_ascii=False, indent=1, sort_keys=True)
-    print('已写出：%s' % path)
+    try:
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(table, f, ensure_ascii=False, indent=1, sort_keys=True)
+    except OSError:
+        print('[失败] 无法写入寄存器表文件。')
+        return 1
+    print('已写出：%s' % OUT_NAME)
     print('  寄存器地址 %d 个，模式取值 %d 个，枚举 %d 组，IOCTL %d 个' % (
         len(table['registers']), len(table['mode_values']), len(table['enums']),
         len(table['ioctls'])))

@@ -26,6 +26,43 @@ NO_WINDOW = 0x08000000
 GUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
 
 
+def _num(value):
+    """把 EC 的 int 或 MQTT 的字符串转成 int；认不出来返回 None。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def floor_targets(pl1, pl2, pl4, pl1_floor, pl2_floor=0):
+    """算「PL1 低于底线」时要补发的功耗墙；None 表示这次不用动。
+
+    只补不压：PL1 已经不低于底线就返回 None；PL2/PL4 只在低于底线时顺手抬起来，
+    不会把 OEM 给的更高值压下去。PL1 读不到（None）时不盲写——宁可这拍不动。
+    """
+    floor = _num(pl1_floor) or 0
+    if floor <= 0:
+        return None
+    cur1 = _num(pl1)
+    if cur1 is None or cur1 >= floor:
+        return None
+    floor2 = _num(pl2_floor) or floor
+    if floor2 < floor:
+        floor2 = floor
+    plan = {'PL1': floor}
+    cur2 = _num(pl2)
+    if cur2 is None or cur2 < floor2:
+        plan['PL2'] = floor2
+    # PL4 是峰值墙，正常应该不低于 PL2；低到地板以下就抬到 PL2 底线，
+    # 避免留下「PL1=55、PL2=65、PL4=10」这种自相矛盾的墙
+    cur4 = _num(pl4)
+    if cur4 is not None and cur4 < floor2:
+        plan['PL4'] = floor2
+    return plan
+
+
 def _run(args, timeout=15):
     res = subprocess.run(args, capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
     text = ''

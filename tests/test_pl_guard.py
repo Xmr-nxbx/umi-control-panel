@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.act.channels.base import CAP_PL_WRITE           # noqa: E402
 from app.act.channels.mqtt_gcu import MqttChannel        # noqa: E402
+from app.act.power import floor_targets                  # noqa: E402
 
 CASES = []
 
@@ -208,6 +209,37 @@ def t_cap_reported_and_reset():
     # 掉线那段必须把 PL_WRITE 一起收回，不能只收 Win 锁
     except_block = whole.split('except Exception as exc')[1].split('self.detail[\'reason\']')[0]
     assert 'CAP_PL_WRITE' in except_block, '断线后功耗墙还挂着 verified = 面板会点出失败'
+
+
+@case('功耗墙底线：PL1 掉到 10W 就补回 55W，PL2 不足也一起补')
+def t_floor_plan_basic():
+    assert floor_targets(10, 10, 165, 55) == {'PL1': 55, 'PL2': 55}, \
+        floor_targets(10, 10, 165, 55)
+
+
+@case('功耗墙底线：PL1 已经够高就不动（只补不压）')
+def t_floor_plan_healthy():
+    assert floor_targets(75, 75, 165, 55) is None
+    assert floor_targets('75', '75', None, 55) is None, 'MQTT 的字符串读数没认出来'
+
+
+@case('功耗墙底线：PL2 有独立底线，PL4 太低时抬到 PL2 底线')
+def t_floor_plan_independent():
+    assert floor_targets('10', '75', '10', 55, 65) == {'PL1': 55, 'PL4': 65}, \
+        floor_targets('10', '75', '10', 55, 65)
+
+
+@case('功耗墙底线：PL2 底线比 PL1 低时抬到 PL1，别发出 PL1>PL2 的墙')
+def t_floor_plan_pl2_order():
+    assert floor_targets(10, 10, 165, 55, 45) == {'PL1': 55, 'PL2': 55}, \
+        floor_targets(10, 10, 165, 55, 45)
+
+
+@case('功耗墙底线：PL1 读不到、或底线没开时都不盲写')
+def t_floor_plan_unknown():
+    assert floor_targets(None, 10, 165, 55) is None
+    assert floor_targets(10, 10, 165, 0) is None
+    assert floor_targets(10, 10, 165, None) is None
 
 
 def main():

@@ -26,12 +26,19 @@ CAP_RGB_WRITE = 'lighting.rgb.write'   # 键盘背光开关（SetPower）
 CAP_LIGHTING_EFFECT_WRITE = 'lighting.effect.write'  # 键盘灯效 SetEffectALL
 CAP_TCC_WRITE = 'cpu.tcc.write'        # CPU TCC 偏移值 + 使能位
 CAP_FAN_SWITCH_WRITE = 'fan.switch_speed.write'  # 风扇换挡间隔（毫秒）
+CAP_TOUCHPAD_WRITE = 'touchpad.write'  # 触摸板开关（EC 0x07AE bit6）
+CAP_USB_CHARGER_WRITE = 'usb_charger.write'  # USB 关机充电（EC 0x0767 bit4）
+CAP_FAN_BOOST = 'fan.boost'            # 风扇强冷（EC 0x0751 bit6，服务写）
+CAP_FAN_RESPECTIVE_WRITE = 'fan.respective.write'  # CPU/GPU 分风扇（EC 0x07C5 bit7）
+CAP_LIGHTING_TIMER_WRITE = 'lighting.timer.write'  # 灯效休眠定时器（服务侧，秒）
 
 ALL_CAPS = (CAP_MODE_READ, CAP_MODE_WRITE, CAP_PL_READ, CAP_PL_WRITE,
             CAP_FAN_RPM, CAP_FAN_MODE, CAP_FAN_CURVE, CAP_FAN_CURVE_WRITE,
             CAP_TEMP_EC, CAP_BATTERY_LIMIT,
             CAP_BATTERY_MODE_WRITE, CAP_WINKEY_WRITE, CAP_DGPU, CAP_RGB, CAP_RGB_WRITE,
-            CAP_LIGHTING_EFFECT_WRITE, CAP_TCC_WRITE, CAP_FAN_SWITCH_WRITE)
+            CAP_LIGHTING_EFFECT_WRITE, CAP_TCC_WRITE, CAP_FAN_SWITCH_WRITE,
+            CAP_TOUCHPAD_WRITE, CAP_USB_CHARGER_WRITE, CAP_FAN_BOOST,
+            CAP_FAN_RESPECTIVE_WRITE, CAP_LIGHTING_TIMER_WRITE)
 
 CAP_LABELS = {
     # 措辞跟着实测走（2026-09-30 全表观察，notes/hardware-channels.md 6.2）：本机的硬件模式总开关是
@@ -57,6 +64,11 @@ CAP_LABELS = {
     CAP_LIGHTING_EFFECT_WRITE: '键盘灯效（效果/亮度/速度/方向/7 色块）',
     CAP_TCC_WRITE: 'CPU TCC 偏移（值 + 使能位）',
     CAP_FAN_SWITCH_WRITE: '风扇换挡间隔（毫秒）',
+    CAP_TOUCHPAD_WRITE: '触摸板开关',
+    CAP_USB_CHARGER_WRITE: 'USB 关机充电',
+    CAP_FAN_BOOST: '风扇强冷（一键满转）',
+    CAP_FAN_RESPECTIVE_WRITE: 'CPU/GPU 风扇独立控制',
+    CAP_LIGHTING_TIMER_WRITE: '灯效休眠定时器（无操作自动熄灯）',
 }
 
 MODES = ('office', 'balance', 'turbo')

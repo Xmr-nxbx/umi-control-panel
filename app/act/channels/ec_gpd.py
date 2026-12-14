@@ -151,8 +151,8 @@ USER_FAN_BIT = 0x80
 # 写了也没效果；SINGLEKBL_ENABLE(0x78C) 只是个状态镜像，EC 固件从内部 0x0826 生成
 # bits5-7、厂商服务 SetBrightness 也 RMW 它、Fn+F6/F7 热键走 WMI 177/178——
 # 三个写者共用一个字节，所以它进了 notes/hardware-channels.md 6.3 第 8 条的禁写清单。
-# 触摸板上有实体拨动开关，OEM 也另有
-# TOUCHPAD_TOGGLE_ON/OFF 命令——两条路会不会互相盖没验证过，面板只读。
+# 触摸板：2026-11-07 可逆验证中 TOUCHPAD_TOGGLE_ON/OFF 只翻转了 OEM 状态，
+# EC 0x07AE bit6 始终为 0，不能证明硬件生效；touchpad.write 保持 unknown，面板只读。
 
 # 16 点风扇表的布局。**这是本文件唯一一处写死地址**，因为这些地址不在 ECSpec 常量表里
 # （厂商代码里就是字面量 3840/3856/3872），本机反射出来的寄存器表根本没有它们。
@@ -652,7 +652,10 @@ class EcChannel:
         # 按一次键它 0x10↔0xA0 的同时 PL1_SETTING_VALUE 75↔10、MYFAN2_L1/L4_PWM、
         # DynamicBoost_MaxinumTGP 整组跟着换（notes/hardware-channels.md 6.2）。映射表在 channels.base，
         # 取值用调度那套四档词，认不出来就是 None，面板照实写「未知」。
-        out['hw_mode'] = hw_mode_of_fan_flag(out['fan_mode_flag'])
+        # bit6（FanBoost_Mode）是强冷叠加位不是模式：0x50 仍是性能档，识别前先摘掉，
+        # 否则强冷一开 hw_mode 就变「未知」，调度与按键文案全被带偏。
+        out['hw_mode'] = hw_mode_of_fan_flag(
+            self.fan_flag_name(None if ctl is None else ctl & ~0x40))
         # OEM 那套 office/balance/turbo 是 GCUBridge 的说法，本机 Creator Center
         # 界面上没有这三档（用户 2026-09-30 确认），EC 侧也不声称能读它。
         out['mode'] = None
@@ -779,7 +782,8 @@ class EcChannel:
             # bracket（0x07C6 bit2）是「写表括号」：厂商写表前**清零**、写完**置一**，
             # 所以读到 1 才是「没人在写」，读到 0 说明这一刻正有写表在进行。
             context = {'fan_ctl_byte': ctl, 'fan_mode_flag': flag,
-                       'hw_mode': hw_mode_of_fan_flag(flag),
+                       'hw_mode': hw_mode_of_fan_flag(
+                           self.fan_flag_name(None if ctl is None else ctl & ~0x40)),
                        'ap_exist': self._bit(0x0741, 0),
                        'split_tables': self._bit(0x07C5, 7),
                        'bracket': self._bit(0x07C6, 2)}

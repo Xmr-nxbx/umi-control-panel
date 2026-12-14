@@ -67,6 +67,8 @@ let lightEffect = 'Breathing';
 let lightEditorInit = false;
 let lightBusy = false;
 let lightSubmitted = null;
+let lightTimerBusy = false;
+let lightTimerSubmitted = null;
 
 // 侧边栏分区：标题/副标题只在这里维护一份。
 const VIEW_META = {
@@ -88,7 +90,13 @@ const ICONS = {
 };
 
 const PRESET_KEY = 'umi.presets.v1';
+const PRESET_FORMAT = 'umi-control-panel.presets';
+const PRESET_LIMIT = 50;
+const PRESET_FILE_LIMIT = 64 * 1024;
 let presets = loadPresets();
+let presetEditingId = null;
+let presetImportDraft = null;
+let presetImportEpoch = 0;
 let plDirty = false;
 let plFilled = false;
 let plBusy = false;
@@ -220,6 +228,9 @@ const PENDING_WORD = '正在生效…';
 // 服务答一次 GETSTATUS）。它只决定「正在生效」挂多久，不影响要不要下发。
 const WINKEY_WAIT_S = 20;
 const KB_WAIT_S = 10;
+const USB_WAIT_S = 20;
+const FAN_BOOST_WAIT_S = 20;
+const LIGHT_TIMER_WAIT_S = 20;
 const TCC_WAIT_S = 20;
 const FANSPEED_WAIT_S = 15;
 
@@ -513,6 +524,8 @@ function renderOem(s) {
   const live = deviceOnline(s);
   const winPend = pendingFor('winkey', live ? oem.win_key_locked : null);
   const kbPend = pendingFor('kbpower', live ? oem.kb_power_on : null);
+  const usbPend = pendingFor('usbcharger', live ? oem.usb_charger_on : null);
+  const boostPend = pendingFor('fanboost', live ? oem.fan_boost_on : null);
   const tccPend = pendingFor('tcc', live ? oem.tcc_offset_enabled : null);
   const fanSpeedPend = fanSpeedSubmitted;
 
@@ -554,15 +567,21 @@ function renderOem(s) {
           + (winPend ? ' · ' + PENDING_WORD : ''),
           oem.win_key_locked != null),
     hwRow('触摸板', onOff(oem.touchpad_on, '开', '关')
-          + '（触摸板上还有个实体拨动开关；OEM 也有 TOUCHPAD_TOGGLE_ON/OFF，'
-          + '但没验证过会不会被实体开关盖掉，所以面板不写）', oem.touchpad_on != null),
+          + '（2026-11-07 实测命令只翻转 OEM 状态，EC 0x07AE bit6 未变化；继续只读）',
+          oem.touchpad_on != null),
     hwRow('键盘背光', kbText + (kbPend ? ' · ' + PENDING_WORD : ''), oem.kb_power_on != null),
     hwRow('单色背光功能', onOff(oem.kb_single_color_on, '开', '关'), oem.kb_single_color_on != null),
     // 用户/Creator Center 叫它「海岸灯」，面板跟着叫，别让他对不上号
     hwRow('海岸灯（灯条）', barText, oem.lightbar_on != null),
     hwRow('TCC 偏移（OEM 读数）', tccText, oem.tcc_offset_c != null),
     hwRow('风扇换挡间隔（OEM 读数）', fanSpeedText, oem.fan_switch_speed_ms != null),
-    hwRow('USB 关机充电', onOff(oem.usb_charger_on, '开', '关'), oem.usb_charger_on != null),
+    hwRow('USB 关机充电', onOff(oem.usb_charger_on, '开', '关')
+          + (usbPend ? ' · ' + PENDING_WORD : ''), oem.usb_charger_on != null),
+    hwRow('风扇强冷', onOff(oem.fan_boost_on, '开', '关')
+          + (boostPend ? ' · ' + PENDING_WORD : ''), oem.fan_boost_on != null),
+    hwRow('灯效休眠', oem.close_timer_s == null ? '未回读'
+          : (oem.close_timer_s ? oem.close_timer_s + ' 秒' : '关闭'), oem.close_timer_s != null),
+    hwRow('CPU/GPU 分风扇', onOff(oem.fan_respective, '开', '关'), oem.fan_respective != null),
     hwRow('OEM 屏幕提示（非 Umi）', oem.osd_hidden == null ? '未知' : (oem.osd_hidden ? '隐藏' : '显示'),
           oem.osd_hidden != null),
     hwRow('Fn 键 / NumPad', `${onOff(oem.fn_locked, '锁', '未锁')} / ${onOff(oem.numpad_locked, '锁', '未锁')}`,
@@ -676,6 +695,8 @@ function renderOverview(s) {
 const QUICK_SWITCHES = {
   kb: { key: 'kbpower', field: 'kb_power_on', cap: 'lighting.rgb.write', label: '键盘背光', on: 'KB_POWER_ON', off: 'KB_POWER_OFF', wait: KB_WAIT_S },
   win: { key: 'winkey', field: 'win_key_locked', cap: 'winkey.write', label: 'Win 键锁定', on: 'WINKEY_LOCK', off: 'WINKEY_UNLOCK', wait: WINKEY_WAIT_S },
+  usb: { key: 'usbcharger', field: 'usb_charger_on', cap: 'usb_charger.write', label: 'USB 关机充电', endpoint: '/api/usb-charger', wait: USB_WAIT_S },
+  boost: { key: 'fanboost', field: 'fan_boost_on', cap: 'fan.boost', label: '风扇强冷', endpoint: '/api/fan-boost', wait: FAN_BOOST_WAIT_S },
 };
 const quickSending = new Set();
 
@@ -700,11 +721,11 @@ function renderQuick(s) {
     ['独显直连', oem.mux_support === false ? '本机未报告支持' : '状态待核实', '服务标志的直连含义尚未验证，暂由 CC 管理'],
     ['色彩模式', oem.display_mode === 'DISPLAY_STANDARD_MODE' ? '标准' : oem.display_mode ? '未识别' : '未回读', '屏幕颜色配置，暂由 CC 管理'],
     ['OEM 功能键屏幕提示', onOff(oem.osd_hidden, '隐藏', '显示'), '由 CC 管理；Umi 独立提示请到更多设置调整'],
-    ['关机 USB 供电', onOff(oem.usb_charger_on, '开启', '关闭'), '暂由 CC 管理'],
   ];
   $('quick-device-status').innerHTML = rows.map(([label, value, desc]) => `<div class="readonly-row"><div><b>${esc(label)}</b><small>${esc(desc)}</small></div><span class="tag">${esc(live ? value || '未回读' : '连接待更新')}</span></div>`).join('');
   if (!live) setText('quick-feedback', '等待设备连接；确认当前状态前不会发送开关指令。');
-  else if (!PENDING.kbpower && !PENDING.winkey && !quickSending.size && /^(等待设备|正在读取设备)/.test($('quick-feedback').textContent)) {
+  else if (!PENDING.kbpower && !PENDING.winkey && !PENDING.usbcharger && !PENDING.fanboost
+    && !quickSending.size && /^(等待设备|正在读取设备)/.test($('quick-feedback').textContent)) {
     setText('quick-feedback', '设备已连接，可以操作。');
   }
 }
@@ -718,7 +739,8 @@ async function toggleQuick(id) {
   renderQuick(lastState);
   setText('quick-feedback', '正在下发' + spec.label + '…');
   try {
-    await api('/api/action', { action: value ? spec.on : spec.off });
+    await (spec.endpoint ? api(spec.endpoint, { on: value })
+      : api('/api/action', { action: value ? spec.on : spec.off }));
     markPending(spec.key, value, spec.wait, spec.label);
     setText('quick-feedback', spec.label + '：已下发，等待设备确认。');
     toast(spec.label + '：已下发');
@@ -924,9 +946,130 @@ function loadPresets() {
   } catch (e) { return []; }
 }
 
-function savePresets() {
-  try { localStorage.setItem(PRESET_KEY, JSON.stringify(presets)); }
-  catch (e) { toast('方案保存失败：' + e.message, true); }
+function savePresets(next = presets) {
+  try {
+    if (next.length > PRESET_LIMIT && next.length > presets.length) throw new Error('最多保存 50 个方案，请先导出备份或删除不需要的方案');
+    localStorage.setItem(PRESET_KEY, JSON.stringify(next));
+    presets = next;
+    return true;
+  } catch (e) { toast('方案保存失败：' + e.message, true); return false; }
+}
+
+function validatePresetContent(p) {
+  const fields = (value, allowed) => value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).every((key) => allowed.includes(key));
+  const integer = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
+  if (!fields(p, ['name', 'mode', 'tcc', 'fanSpeed', 'lighting'])
+      || typeof p.name !== 'string' || !p.name.trim() || p.name.trim().length > 24
+      || /[\u0000-\u001f\u007f]/.test(p.name)) throw new Error('方案名称须为 1～24 个字符，且不能含未知字段或控制字符');
+  if ('mode' in p && !['office', 'balance', 'turbo'].includes(p.mode)) throw new Error('方案档位不受支持');
+  if ('tcc' in p && (!fields(p.tcc, ['value', 'enabled']) || !integer(p.tcc.value, 0, 5)
+      || typeof p.tcc.enabled !== 'boolean')) throw new Error('提前降温设置无效（0～5 °C）');
+  if ('fanSpeed' in p && (!fields(p.fanSpeed, ['ms', 'enabled']) || !integer(p.fanSpeed.ms, 100, 2000)
+      || p.fanSpeed.ms % 100 !== 0 || typeof p.fanSpeed.enabled !== 'boolean')) throw new Error('风扇响应须为 100～2000 ms，且为 100 的整数倍');
+  if ('lighting' in p) {
+    const light = p.lighting;
+    if (!fields(light, ['effect', 'light', 'speed', 'direction', 'colors', 'welcome'])
+        || !KB_EFFECTS.some((effect) => effect.id === light.effect)
+        || !integer(light.light, 0, 4) || !integer(light.speed, 0, 4) || light.welcome !== false
+        || !['None', 'LeftRight', 'RightLeft'].includes(light.direction)
+        || !Array.isArray(light.colors) || light.colors.length !== 7
+        || !light.colors.every((color) => Array.isArray(color) && color.length === 3
+          && color.every((v) => integer(v, 0, 255)))) throw new Error('键盘灯效方案字段或范围无效');
+    const opts = KB_EFFECT_OPTS[light.effect];
+    if ((opts.dir === 'none' && light.direction !== 'None')
+        || (opts.dir === 'lr' && light.direction === 'None')) throw new Error('灯效与方向不匹配');
+  }
+  if (!['mode', 'tcc', 'fanSpeed', 'lighting'].some((key) => key in p)) throw new Error('方案没有可保存的设置');
+  if (p.mode && p.mode !== 'turbo' && (p.tcc || p.fanSpeed)) throw new Error('含降温或风扇响应的方案须使用造物者模式');
+  return { ...structuredClone(p), name: p.name.trim() };
+}
+
+function presetContent(p) {
+  const content = { name: p.name };
+  for (const key of ['mode', 'tcc', 'fanSpeed', 'lighting']) {
+    if (Object.hasOwn(p, key)) content[key] = p[key];
+  }
+  return validatePresetContent(content);
+}
+
+function encodePresetFile(items) {
+  if (!items.length || items.length > PRESET_LIMIT) throw new Error('请选择 1～50 个方案');
+  const text = JSON.stringify({ format: PRESET_FORMAT, version: 1, presets: items.map(presetContent) }, null, 2);
+  if (new TextEncoder().encode(text).length > PRESET_FILE_LIMIT) throw new Error('文件超过 64 KiB，请逐个导出');
+  return text;
+}
+
+function decodePresetFile(text) {
+  if (new TextEncoder().encode(text).length > PRESET_FILE_LIMIT) throw new Error('文件超过 64 KiB');
+  let doc;
+  try { doc = JSON.parse(text.replace(/^\uFEFF/, '')); }
+  catch (e) { throw new Error('文件不是有效的 JSON'); }
+  if (!doc || doc.format !== PRESET_FORMAT || doc.version !== 1 || !Array.isArray(doc.presets)
+      || Object.keys(doc).some((key) => !['format', 'version', 'presets'].includes(key))) {
+    throw new Error('仅支持版本 1 的 Umi 方案文件，不支持其他控制台的配置');
+  }
+  if (!doc.presets.length || doc.presets.length > PRESET_LIMIT) throw new Error('文件须包含 1～50 个方案');
+  return doc.presets.map(validatePresetContent);
+}
+
+function exportPresets(items) {
+  try {
+    const blob = new Blob([encodePresetFile(items)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'umi-presets.json';
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已生成方案备份；分享前请检查文件内容');
+  } catch (e) { toast('无法导出：' + e.message, true); }
+}
+
+function cancelPresetImport() {
+  presetImportEpoch++;
+  presetImportDraft = null;
+  $('preset-import-preview').hidden = true;
+  $('preset-import-list').replaceChildren();
+  $('preset-file').value = '';
+}
+
+async function previewPresetImport(file) {
+  if (!file || presetBusy) return;
+  cancelPresetImport();
+  const epoch = presetImportEpoch;
+  try {
+    if (file.size > PRESET_FILE_LIMIT) throw new Error('文件超过 64 KiB');
+    const text = await file.text();
+    if (epoch !== presetImportEpoch || presetBusy) return;
+    const items = decodePresetFile(text);
+    if (presets.length + items.length > PRESET_LIMIT) throw new Error('导入后超过 50 个方案，请先整理已有方案');
+    presetImportDraft = items;
+    $('preset-import-list').innerHTML = items.map((p) =>
+      `<div class="preset-import-item"><strong>${esc(p.name)}</strong><div class="preset-chips">${presetChips(p)}</div></div>`).join('');
+    $('preset-import-title').textContent = `确认导入 ${items.length} 个方案`;
+    $('preset-import-preview').hidden = false;
+    $('btn-preset-import-save').focus();
+  } catch (e) {
+    if (epoch === presetImportEpoch) toast('导入失败：' + e.message, true);
+  }
+}
+
+function commitPresetImport() {
+  if (!presetImportDraft || presetBusy) return;
+  const names = new Set(presets.map((p) => p.name));
+  const additions = presetImportDraft.map((p) => {
+    let name = p.name;
+    for (let i = 2; names.has(name); i++) {
+      const suffix = ` (${i})`;
+      name = p.name.slice(0, 24 - suffix.length) + suffix;
+    }
+    names.add(name);
+    return { ...structuredClone(p), name, id: 'p' + crypto.randomUUID(), ts: Date.now() };
+  });
+  if (!savePresets([...additions, ...presets])) return;
+  cancelPresetImport();
+  renderPresets();
+  toast(`已导入 ${additions.length} 个方案，尚未应用到硬件`);
 }
 
 function effectLabel(id) {
@@ -942,7 +1085,7 @@ function capturePreset(name, include) {
   const s = lastState || {};
   const hw = s.hardware || {};
   const oem = hw.oem || {};
-  const p = { id: 'p' + Date.now().toString(36), name, ts: Date.now() };
+  const p = { id: 'p' + crypto.randomUUID(), name, ts: Date.now() };
   if (include.mode) {
     const mode = currentOemMode(s);
     if (mode) p.mode = mode;
@@ -982,21 +1125,33 @@ function renderPresets() {
       <div class="preset-chips">${presetChips(p)}</div>
       <div class="btn-row">
         <button class="primary" data-apply="${esc(p.id)}">应用方案</button>
+        <button class="ghost" data-rename="${esc(p.id)}">重命名</button>
+        <button class="ghost" data-export="${esc(p.id)}">导出</button>
         <button class="ghost" data-del="${esc(p.id)}">删除</button>
       </div>
     </div>`).join('');
   box.querySelectorAll('[data-apply]').forEach((b) => {
     b.onclick = () => applyPreset(b.dataset.apply, b);
   });
+  box.querySelectorAll('[data-rename]').forEach((b) => {
+    b.onclick = () => showPresetForm(true, b.dataset.rename);
+  });
+  box.querySelectorAll('[data-export]').forEach((b) => {
+    b.onclick = () => {
+      const p = presets.find((x) => x.id === b.dataset.export);
+      if (p && !presetBusy) exportPresets([p]);
+    };
+  });
   box.querySelectorAll('[data-del]').forEach((b) => {
     b.onclick = () => {
       const p = presets.find((x) => x.id === b.dataset.del);
-      if (!p || !confirm(`删除方案「${p.name}」？`)) return;
-      presets = presets.filter((x) => x.id !== b.dataset.del);
-      savePresets();
+      if (!p || presetBusy || !confirm(`删除方案「${p.name}」？`)) return;
+      if (!savePresets(presets.filter((x) => x.id !== b.dataset.del))) return;
+      if (presetEditingId === p.id) showPresetForm(false);
       renderPresets();
     };
   });
+  if (presetBusy) renderPresetLock();
 }
 
 function deviceOnline(s) {
@@ -1042,6 +1197,8 @@ async function waitPresetState(match, timeout = 45000) {
 async function applyPreset(id, btn) {
   const p = presets.find((x) => x.id === id);
   if (!p || presetBusy) return;
+  try { presetContent(p); }
+  catch (e) { toast('方案无效：' + e.message, true); return; }
   if (oemWriting || spcBusy || spcSubmitted || plBusy || plSubmitted || fanSpeedBusy || fanSpeedSubmitted
       || lightBusy || lightSubmitted || quickSending.size || Object.keys(PENDING).length) {
     toast('其他设置正在生效，请确认完成后再应用方案', true); return;
@@ -1777,12 +1934,65 @@ function updateLightPower(oem, caps) {
   btn.onclick = () => toggleQuick('kb');
 }
 
+function renderLightTimer(s) {
+  const oem = (((s || {}).hardware || {}).oem || {});
+  const current = Number.isInteger(oem.close_timer_s) ? oem.close_timer_s : null;
+  if (lightTimerSubmitted) {
+    if (deviceOnline(s) && current === lightTimerSubmitted.want) {
+      lightTimerSubmitted = null;
+      setText('light-timer-feedback', '已生效：休眠时间读数已确认。');
+      toast('无操作自动熄灯：已生效');
+    } else if (Date.now() > lightTimerSubmitted.until) {
+      lightTimerSubmitted = null;
+      setText('light-timer-feedback', '未等到一致读数，请核对当前时间后再试。');
+      toast('休眠时间未确认', true);
+    }
+  }
+  const cap = (((s || {}).capabilities || {})['lighting.timer.write'] || {});
+  const can = deviceOnline(s) && cap.state === 'verified' && current != null;
+  const locked = !can || lightTimerBusy || !!lightTimerSubmitted || presetBusy;
+  $('light-timer').disabled = locked;
+  $('btn-light-timer').disabled = locked;
+  if (!lightTimerBusy && !lightTimerSubmitted && current != null) {
+    $('light-timer').value = String(current);
+  }
+  if (lightTimerBusy) setText('light-timer-feedback', '正在下发休眠时间…');
+  else if (lightTimerSubmitted) setText('light-timer-feedback', '已下发，正在等待设备确认…');
+  else if (!can) setText('light-timer-feedback', '等待设备回读，或该能力尚未验证。');
+  else if (!/^(已生效|未等到|未完成)/.test($('light-timer-feedback').textContent)) {
+    setText('light-timer-feedback', '选择官方时间档位，保存后等待读数确认。');
+  }
+}
+
+async function applyLightTimer() {
+  const seconds = Number($('light-timer').value);
+  renderLightTimer(lastState);
+  if ($('btn-light-timer').disabled) return;
+  if (!Number.isInteger(seconds)) return;
+  lightTimerBusy = true;
+  renderLightTimer(lastState);
+  try {
+    await api('/api/lighting-timer', { seconds });
+    lightTimerSubmitted = { want: seconds, until: Date.now() + LIGHT_TIMER_WAIT_S * 1000 };
+    setText('light-timer-feedback', '已下发，等待设备确认。');
+    toast('无操作自动熄灯：已下发');
+  } catch (e) {
+    setText('light-timer-feedback', '未完成：' + e.message);
+    toast('下发失败：' + e.message, true);
+  } finally {
+    lightTimerBusy = false;
+    renderLightTimer(lastState);
+  }
+  poll();
+}
+
 function renderLighting(s) {
   const editor = $('light-editor');
   const hint = $('light-hint');
   if (!editor) return;
   const caps = (s || {}).capabilities || {};
   const oem = ((s || {}).hardware || {}).oem || {};
+  renderLightTimer(s);
   const mqCh = ((s || {}).channels || []).find((c) => c.name === 'mqtt') || {};
   const cap = caps['lighting.effect.write'] || {};
   const can = mqCh.alive && cap.state === 'verified';
@@ -2000,6 +2210,7 @@ let oemDraft = null;
 let oemType = 'CPU';
 let oemLoading = false;
 let oemWriting = false;
+let fanRespectiveBusy = false;
 let oemDragIndex = null;
 let oemFocusIndex = null;
 let oemChartGeometry = null;
@@ -2187,6 +2398,71 @@ function bindOemCurveCanvas() {
   };
 }
 
+function fanRespectiveWritable() {
+  const cap = (((lastState || {}).capabilities || {})['fan.respective.write'] || {});
+  const name = ((((lastState || {}).hardware || {}).oem) || {}).fan_table;
+  return fanSource === 'mqtt' && !!oemCurve && !oemCurve.stale
+    && typeof oemCurve.fan_control_respective === 'boolean'
+    && !oemLoading && !oemWriting && !curveLoading && !fanRespectiveBusy
+    && cap.state === 'verified' && currentOemMode(lastState) === 'turbo' && !PENDING.mode
+    && !presetBusy && deviceOnline(lastState) && (!name || name === oemCurve.name);
+}
+
+function renderFanRespective() {
+  const current = fanSource === 'mqtt' && oemCurve
+    && typeof oemCurve.fan_control_respective === 'boolean' ? oemCurve.fan_control_respective : null;
+  const button = $('fan-respective');
+  button.disabled = !fanRespectiveWritable();
+  button.classList.toggle('on', current === true);
+  button.classList.toggle('pending', fanRespectiveBusy);
+  button.setAttribute('aria-checked', String(current === true));
+  setText('fan-respective-state', fanRespectiveBusy ? '等待确认…'
+    : current == null ? '等待读数' : current ? '已开启' : '已关闭');
+  setText('fan-independent-state', '独立输出 · ' + (current == null ? '等待回读' : current ? '开启' : '关闭'));
+  if (fanRespectiveBusy) return;
+  const feedback = $('fan-respective-feedback').textContent;
+  if (current == null) setText('fan-respective-feedback', '读取当前 OEM 曲线后可以操作。');
+  else if (!/^(已生效|已下发|未完成)/.test(feedback)) {
+    setText('fan-respective-feedback', fanRespectiveWritable()
+      ? '切换后会重新读取 Fan/Table 确认；不会改变曲线占空草稿。'
+      : '开启造物者模式并保持 OEM 曲线为最新读数后，可以操作。');
+  }
+}
+
+async function toggleFanRespective() {
+  renderFanRespective();
+  if ($('fan-respective').disabled) return;
+  const want = !oemCurve.fan_control_respective;
+  const name = oemCurve.name;
+  const epoch = oemEpoch;
+  let submitted = false;
+  fanRespectiveBusy = true;
+  oemWriting = true;
+  renderOemCurve();
+  setText('fan-respective-feedback', '正在下发分风扇设置…');
+  try {
+    await api('/api/fan-respective', { enabled: want });
+    submitted = true;
+    setText('fan-respective-feedback', '已下发，正在重新读取 Fan/Table 确认…');
+    toast('CPU / GPU 分风扇：已下发');
+    const loaded = normalizeOemCurve(await api('/api/fan-curve?source=mqtt'));
+    if (epoch !== oemEpoch || loaded.name !== name) throw new Error('档位或风扇表已变化，请重新读取');
+    if (loaded.fan_control_respective !== want) throw new Error('回读标志与目标不一致');
+    oemCurve = { ...oemCurve, fan_control_respective: want };
+    setText('fan-respective-feedback', '已生效：分风扇读数已确认，曲线占空草稿未改变。');
+    toast('CPU / GPU 分风扇：已生效');
+  } catch (e) {
+    const message = (submitted ? '已下发，但未确认：' : '未完成：') + e.message;
+    setText('fan-respective-feedback', message);
+    toast(message, true);
+  } finally {
+    fanRespectiveBusy = false;
+    oemWriting = false;
+    renderOemCurve();
+  }
+  poll();
+}
+
 function renderOemCurve() {
   const box = $('fan-curve-editor');
   const hint = $('fan-curve-hint');
@@ -2196,7 +2472,7 @@ function renderOemCurve() {
   $('btn-curve-undo').disabled = !oemWritable() || !oemDraftChanged(oemType);
   $('btn-curve-default').disabled = !oemWritable();
   $('fan-curve-empty').hidden = !!oemCurve || !!curveData;
-  setText('fan-independent-state', '独立输出 · ' + (oemCurve ? triText(oemCurve.fan_control_respective, '开启 · 只读', '关闭 · 只读') : '等待回读'));
+  renderFanRespective();
   if (fanSource !== 'mqtt' || !oemCurve) { box.innerHTML = ''; return; }
   hint.classList.remove('err');
   const can = oemWritable();
@@ -2372,7 +2648,8 @@ function renderCaps(s) {
                  'fan.rpm', 'fan.mode', 'fan.curve', 'fan.curve.write', 'ec.temp',
                  'battery.limit',
                  'battery.mode.write', 'winkey.write', 'gpu.mux', 'lighting.rgb',
-                 'lighting.rgb.write'];
+                 'lighting.rgb.write', 'usb_charger.write', 'touchpad.write', 'fan.boost',
+                 'fan.respective.write', 'lighting.timer.write'];
   const stateText = { verified: '可用', unknown: '待验证', blocked: '受限',
                       missing: '缺本机配置', unsupported: '不支持' };
   $('caps').innerHTML = shown.map((cap) => {
@@ -2725,6 +3002,10 @@ $('btn-fan-curve').onclick = () => loadFanCurve(true);
 $('btn-fan-curve-oem').onclick = () => loadOemCurve(true);
 $('quick-kb').onclick = () => toggleQuick('kb');
 $('quick-win').onclick = () => toggleQuick('win');
+$('quick-usb').onclick = () => toggleQuick('usb');
+$('quick-boost').onclick = () => toggleQuick('boost');
+$('btn-light-timer').onclick = applyLightTimer;
+$('fan-respective').onclick = toggleFanRespective;
 $('fanspeed-enabled').onchange = () => { fanSpeedDirty = true; renderFanSpeed(lastState); };
 $('fanspeed-value').oninput = () => { fanSpeedDirty = true; renderFanSpeed(lastState); };
 $('btn-fanspeed-apply').onclick = () => applyFanSpeed();
@@ -2736,19 +3017,38 @@ $('btn-stop').onclick = async () => {
 };
 
 // ---------- 自定义方案 ----------
-function showPresetForm(on) {
+function showPresetForm(on, id = null) {
   const form = $('preset-form');
-  if (!form) return;
+  if (!form || presetBusy) return;
+  const existing = id ? presets.find((p) => p.id === id) : null;
+  if (id && !existing) return;
+  presetEditingId = on && existing ? id : null;
   form.hidden = !on;
+  form.querySelector('.preset-includes').hidden = !!presetEditingId;
+  $('btn-preset-save').textContent = presetEditingId ? '保存名称' : '保存方案';
   if (on) {
-    if ($('preset-name')) { $('preset-name').value = ''; $('preset-name').focus(); }
+    $('preset-name').value = existing ? existing.name : '';
+    $('preset-name').focus();
   }
 }
 $('btn-preset-new').onclick = () => showPresetForm(true);
 $('btn-preset-cancel').onclick = () => showPresetForm(false);
+$('btn-preset-import').onclick = () => { if (!presetBusy) $('preset-file').click(); };
+$('preset-file').onchange = () => previewPresetImport($('preset-file').files[0]);
+$('btn-preset-import-save').onclick = commitPresetImport;
+$('btn-preset-import-cancel').onclick = cancelPresetImport;
+$('btn-preset-export').onclick = () => { if (!presetBusy) exportPresets(presets); };
 $('btn-preset-save').onclick = () => {
+  if (presetBusy) return;
   const name = (($('preset-name') || {}).value || '').trim();
-  if (!name) { toast('先给方案起个名字', true); return; }
+  if (!name || name.length > 24 || /[\u0000-\u001f\u007f]/.test(name)) {
+    toast('方案名称须为 1～24 个字符，且不能含控制字符', true); return;
+  }
+  if (presetEditingId) {
+    if (!presets.some((p) => p.id === presetEditingId)) { toast('方案已不存在', true); return; }
+    if (!savePresets(presets.map((p) => p.id === presetEditingId ? { ...p, name } : p))) return;
+    showPresetForm(false); renderPresets(); toast('方案已重命名，设置未改变'); return;
+  }
   const include = {
     mode: !!($('preset-inc-mode') || {}).checked,
     tcc: !!($('preset-inc-tcc') || {}).checked,
@@ -2770,8 +3070,9 @@ $('btn-preset-save').onclick = () => {
     toast('当前读数里没有可保存的已验证设置，等面板转两秒再试', true);
     return;
   }
-  presets.unshift(p);
-  savePresets();
+  try { presetContent(p); }
+  catch (e) { toast('未保存：' + e.message, true); return; }
+  if (!savePresets([p, ...presets])) return;
   showPresetForm(false);
   renderPresets();
   toast(`方案「${name}」已保存在本机浏览器`);

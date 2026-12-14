@@ -18,6 +18,12 @@ STATIC = {'/': ('index.html', 'text/html; charset=utf-8'),
           '/umi.ico': ('umi.ico', 'image/x-icon'),
           '/manifest.webmanifest': ('manifest.webmanifest', 'application/manifest+json')}
 SENSITIVE_KEYS = {'password', 'token', 'secret'}
+DEDICATED_ACTIONS = frozenset({
+    'TOUCHPAD_TOGGLE_ON', 'TOUCHPAD_TOGGLE_OFF',
+    'USB_CHARGER_ON', 'USB_CHARGER_OFF',
+    'FAN_BOOST_ON', 'FAN_BOOST_OFF', 'SET_FAN_RESPECTIVE',
+    'KEYBOARD_LIGHTBAR_TIMER_ON', 'KEYBOARD_LIGHTBAR_TIMER_OFF',
+})
 
 # 面板每 2 秒轮询一次的地址。成功的轮询不记日志——
 # 一记就把「最近日志」刷满（600 行只够一分钟），用户真正想看的动作反而被挤掉。
@@ -206,8 +212,32 @@ def make_handler(daemon, cfg, on_shutdown):
                 self._send(200 if ok else 400, {'ok': ok, 'detail': detail})
             elif path == '/api/action':
                 action = str(body.get('action', ''))
+                if action in DEDICATED_ACTIONS:
+                    self._send(409, {'ok': False, 'detail': '该动作必须走专用接口，以便检查值域与硬件回声'})
+                    return
                 extra = body.get('extra') if isinstance(body.get('extra'), dict) else None
                 ok, detail = daemon.hw.send_action(action, extra)
+                self._send(200 if ok else 409, {'ok': ok, 'detail': detail})
+            elif path in ('/api/touchpad', '/api/usb-charger', '/api/fan-boost'):
+                if type(body.get('on')) is not bool:
+                    self._send(400, {'ok': False, 'detail': '只接受 {on: true/false}'})
+                    return
+                setter = {'/api/touchpad': daemon.hw.set_touchpad,
+                          '/api/usb-charger': daemon.hw.set_usb_charger,
+                          '/api/fan-boost': daemon.hw.set_fan_boost}[path]
+                ok, detail = setter(body['on'])
+                self._send(200 if ok else 409, {'ok': ok, 'detail': detail})
+            elif path == '/api/fan-respective':
+                if type(body.get('enabled')) is not bool:
+                    self._send(400, {'ok': False, 'detail': '只接受 {enabled: true/false}'})
+                    return
+                ok, detail = daemon.hw.set_fan_respective(body['enabled'])
+                self._send(200 if ok else 409, {'ok': ok, 'detail': detail})
+            elif path == '/api/lighting-timer':
+                if type(body.get('seconds')) is not int:
+                    self._send(400, {'ok': False, 'detail': '只接受 {seconds: 整数秒}'})
+                    return
+                ok, detail = daemon.hw.set_lighting_timer(body['seconds'])
                 self._send(200 if ok else 409, {'ok': ok, 'detail': detail})
             elif path == '/api/fan-curve':
                 # 写曲线只有一条路：OEM 服务的 SET_FAN_SPEED_CURVE_SETTING。
@@ -252,6 +282,9 @@ def make_handler(daemon, cfg, on_shutdown):
                 # 三条独立 if，缺哪条就不发哪条，逻辑在 MqttChannel.set_power_limits。
                 ok, detail = daemon.hw.set_power_limits(
                     body.get('pl1'), body.get('pl2'), body.get('pl4'))
+                if ok:
+                    # 人写的是临时墙，底线守护让路 10 分钟
+                    daemon.note_manual_power_limits()
                 self._send(200 if ok else 409, {'ok': ok, 'detail': detail})
             elif path == '/api/fan-mode':
                 ok, detail = daemon.set_fan_mode(str(body.get('flag', '')))

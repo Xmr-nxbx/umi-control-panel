@@ -62,8 +62,17 @@
     "BALANCEDMODE": {"topic": "battery_control", "cap": "battery.mode.write", "label": "电池-平衡（EC AP_OEM_BYTE4 高半字节=1；未做可逆验证，用户同意前不下发）"},
     "HEALTHYMODE": {"topic": "battery_control", "cap": "battery.mode.write", "label": "电池-健康（高半字节=2；未做可逆验证，用户同意前不下发）"},
     "PERFORMANCEDMODE": {"topic": "battery_control", "cap": "battery.mode.write", "label": "电池-长效（高半字节=0，开机默认；未做可逆验证，用户同意前不下发）"},
-    "TOUCHPAD_TOGGLE_ON": {"topic": "setting_control", "cap": "touchpad", "label": "触摸板开"},
-    "TOUCHPAD_TOGGLE_OFF": {"topic": "setting_control", "cap": "touchpad", "label": "触摸板关"}
+    "TOUCHPAD_TOGGLE_ON": {"topic": "setting_control", "cap": "touchpad.write", "label": "触摸板开（EC 0x07AE bit6 清零）"},
+    "TOUCHPAD_TOGGLE_OFF": {"topic": "setting_control", "cap": "touchpad.write", "label": "触摸板关（EC 0x07AE bit6 置位）"},
+    "USB_CHARGER_ON": {"topic": "setting_control", "cap": "usb_charger.write", "label": "USB 关机充电开（EC 0x0767 bit4 置位）"},
+    "USB_CHARGER_OFF": {"topic": "setting_control", "cap": "usb_charger.write", "label": "USB 关机充电关（EC 0x0767 bit4 清零）"},
+    "KEYBOARD_LIGHTBAR_TIMER_ON": {"topic": "setting_control", "cap": "lighting.timer.write",
+                                   "label": "灯效休眠定时器开（Mins 字段实为秒；回读 Setting/Status.CloseTimer）"},
+    "KEYBOARD_LIGHTBAR_TIMER_OFF": {"topic": "setting_control", "cap": "lighting.timer.write",
+                                    "label": "灯效休眠定时器关（CloseTimer 归 0）"},
+    "SET_FAN_RESPECTIVE": {"topic": "fan_control", "value": "SET_FAN_CONTROL_RESPECTIVE",
+                           "cap": "fan.respective.write",
+                           "label": "CPU/GPU 分风扇（Name+FanControlRespective；EC 0x07C5 bit7；高温保护置位时服务忽略）"}
   },
   "status_fields": {
     "Tray/Status": {"OperatingMode": "mode.read", "FanBoostEnable": "fan.boost"},
@@ -72,10 +81,12 @@
                    "FAN_FanSwitchSpeed": "fan.switch_speed.write", "FAN_FanSwitchSpeedEnabled": "fan.switch_speed.write"},
     "Keyboard/Status": {"powerStatus": "lighting.rgb", "brightNess": "lighting.rgb"},
     "HidLightbar/Status": {"powerStatus": "lighting.rgb", "brightNess": "lighting.rgb"},
-    "Setting/Status": {"WinKey": "winkey", "TouchpadToggle": "touchpad", "LightBar": "lighting.rgb",
-                       "SingleColorKBBL": "lighting.rgb", "UsbCharger": "usb.charger", "OSD": "osd",
+    "Setting/Status": {"WinKey": "winkey", "TouchpadToggle": "touchpad.write", "LightBar": "lighting.rgb",
+                       "SingleColorKBBL": "lighting.rgb", "UsbCharger": "usb_charger.write", "OSD": "osd",
+                       "CloseTimer": "lighting.timer.write",
                        "FnKey": "fn.hotkey", "NumPad": "numpad", "DisplayMode": "display.mode",
                        "DiscreteGpuDirectConnectionSwitch_Status": "gpu.mux"},
+    "Fan/Table": {"FanControlRespective": "fan.respective.write"},
     "BatteryProtection/Status": {"Report": "battery.limit"}
   }
 }

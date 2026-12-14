@@ -181,14 +181,14 @@ class DesktopPreferencesTests(DesktopTestCase):
         d._osd('enabled')
         self.assertEqual(d.osd.calls, [('show', 'enabled', '')])
 
-    def test_physical_key_still_changes_intent_when_osd_is_disabled(self):
+    def test_external_fan_byte_keeps_intent_when_osd_is_disabled(self):
         d = self.fake_daemon(False)
         d.hw.ec = SimpleNamespace(fan_flag_name=lambda value: value)
         d.set_intent = Mock(return_value=(True, 'ok'))
-        for flag, intent in (('Turbo_Mode', 'turbo'), ('Normal_Mode', 'auto'),
-                             ('User_Fan_HiMode', 'office')):
+        for flag in ('Turbo_Mode', 'Normal_Mode', 'User_Fan_HiMode'):
             d.on_fan_key(None, flag)
-            d.set_intent.assert_called_with(intent, announce=False)
+        # 0x0751 是服务的输出，不再当成按键；关掉 OSD 也不能把意图这条线带歪
+        d.set_intent.assert_not_called()
         self.assertEqual(d.osd.calls, [])
 
     def test_state_merges_current_preferences_without_mutating_previous_state(self):

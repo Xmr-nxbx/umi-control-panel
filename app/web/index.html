@@ -128,16 +128,18 @@
 
       <section class="view" id="view-quick">
         <section class="card control-section">
-          <div class="section-heading"><h2>键盘与快捷键</h2><p>点击开关即可操作；等状态确认后再进行下一次切换。</p></div>
+          <div class="section-heading"><h2>键盘、USB 与散热</h2><p>点击开关即可操作；等状态确认后再进行下一次切换。</p></div>
           <div class="control-list">
             <div class="control-row"><div class="control-copy"><b>键盘背光</b><small>开关灯光，不改变已经选好的颜色和效果。</small></div><span class="control-value" id="quick-kb-state">等待读数</span><button class="toggle" id="quick-kb" role="switch" aria-checked="false" aria-label="键盘背光" disabled><span class="toggle-knob"></span></button></div>
             <div class="control-row"><div class="control-copy"><b>Win 键锁定</b><small>游戏时防止误按 Win 键；关闭后恢复正常使用。</small></div><span class="control-value" id="quick-win-state">等待读数</span><button class="toggle" id="quick-win" role="switch" aria-checked="false" aria-label="Win 键锁定" disabled><span class="toggle-knob"></span></button></div>
+            <div class="control-row"><div class="control-copy"><b>USB 关机充电</b><small>关机后通过 USB 给其他设备供电；关闭可减少待机耗电。</small></div><span class="control-value" id="quick-usb-state">等待读数</span><button class="toggle" id="quick-usb" role="switch" aria-checked="false" aria-label="USB 关机充电" disabled><span class="toggle-knob"></span></button></div>
+            <div class="control-row"><div class="control-copy"><b>风扇强冷</b><small>立即提高风扇转速，噪音会明显增大；切换硬件档后可能由 OEM 重算。</small></div><span class="control-value" id="quick-boost-state">等待读数</span><button class="toggle" id="quick-boost" role="switch" aria-checked="false" aria-label="风扇强冷" disabled><span class="toggle-knob"></span></button></div>
           </div>
           <div class="btn-row"><button class="ghost" data-goto="lighting">设置灯效与颜色 →</button></div>
           <p class="draft-status" id="quick-feedback" role="status" aria-live="polite">正在读取设备状态。</p>
         </section>
         <section class="card"><div class="section-heading"><h2>电池与显示</h2><p>这里显示当前状态，尚未接入的设置仍由 Creator Center 管理。</p></div><div class="readonly-list" id="quick-device-status"></div></section>
-        <details class="disclosure"><summary>为什么有些 CC 开关还不能操作？</summary><p class="parameter-help">USB 关机供电、OEM 屏幕提示、色彩模式和独显直连仍在核对本机指令与还原方式；电池保养涉及充电安全，不在这里试写。不会把截图上的开关位置当成设备当前状态。</p></details>
+        <details class="disclosure"><summary>为什么有些 CC 开关还不能操作？</summary><p class="parameter-help">触摸板命令实测只改变 OEM 状态、没有落到 EC，因此继续只读；OEM 屏幕提示、色彩模式和独显直连仍在核对本机指令与还原方式。电池保养涉及充电安全，不在这里试写。不会把截图上的开关位置当成设备当前状态。</p></details>
       </section>
 
       <section class="view" id="view-creator">
@@ -212,7 +214,9 @@
             <p class="hint" id="fan-default-feedback" role="status" hidden></p>
             <details class="disclosure reference-values"><summary>独立输出、默认来源与高级读数</summary>
               <p class="parameter-help" id="fan-independent-state">独立输出状态待更新</p>
-              <p class="parameter-help">默认占空来自本机 Creator Center 保存的默认表，仅在温度阈值逐点匹配时填入；缓存缺失或不匹配时不使用估算值。此操作不改变温度阈值、独立输出及另一张曲线，也不执行官方整表重置。独立输出开关仍只读。</p>
+              <div class="control-row"><div class="control-copy"><b>CPU / GPU 分风扇</b><small>切换两颗风扇是否分别使用各自曲线；高温保护开启时拒绝修改。</small></div><span class="control-value" id="fan-respective-state">等待读数</span><button class="toggle" id="fan-respective" role="switch" aria-checked="false" aria-label="CPU 与 GPU 分风扇" disabled><span class="toggle-knob"></span></button></div>
+              <p class="draft-status" id="fan-respective-feedback" role="status" aria-live="polite">读取当前 OEM 曲线后可以操作。</p>
+              <p class="parameter-help">默认占空来自本机 Creator Center 保存的默认表，仅在温度阈值逐点匹配时填入；缓存缺失或不匹配时不使用估算值。此操作不改变温度阈值、独立输出及另一张曲线，也不执行官方整表重置。</p>
               <div class="btn-row"><button id="btn-fan-curve" class="ghost">读取 EC 对照</button></div>
               <div class="fan-facts"><span><b>输出下限</b> 非零低值可能被固件抬到 30%</span><span><b>渐进变化</b> 转速不会瞬间跳变</span><span><b>安全保护</b> 高温时拒绝修改</span></div>
             </details>
@@ -308,6 +312,18 @@
             <b id="light-power-state">--</b>
             <button id="btn-light-power">--</button>
           </div>
+          <div class="control-row">
+            <div class="control-copy"><b>无操作自动熄灯</b><small>到时关闭键盘与灯条灯光；选择「关闭」则不自动熄灯。</small></div>
+            <select id="light-timer" aria-label="无操作自动熄灯时间" disabled>
+              <option value="0">关闭</option><option value="10">10 秒</option><option value="15">15 秒</option>
+              <option value="20">20 秒</option><option value="30">30 秒</option><option value="45">45 秒</option>
+              <option value="60">1 分钟</option><option value="120">2 分钟</option><option value="300">5 分钟</option>
+              <option value="600">10 分钟</option><option value="1200">20 分钟</option><option value="1800">30 分钟</option>
+              <option value="3600">1 小时</option><option value="7200">2 小时</option><option value="10800">3 小时</option>
+            </select>
+            <button id="btn-light-timer" disabled>保存时间</button>
+          </div>
+          <p class="draft-status" id="light-timer-feedback" role="status" aria-live="polite">正在读取当前休眠时间。</p>
           <div id="light-editor" class="light-editor" hidden>
             <div class="light-row">
               <span class="light-label">灯效</span>
@@ -428,8 +444,21 @@
           <p class="preset-guide">先在造物者和灯光页调好，再选择要保存的内容。方案暂不保存功耗滑块和风扇曲线，避免与你当前的曲线草稿混淆。</p>
           <div class="btn-row">
             <button id="btn-preset-new" class="primary">保存当前设置为方案</button>
+            <button id="btn-preset-import" class="ghost">导入方案</button>
+            <button id="btn-preset-export" class="ghost">导出全部</button>
             <button id="btn-preset-refresh" class="ghost">刷新读数</button>
           </div>
+          <input id="preset-file" type="file" accept=".json,application/json" aria-label="选择 Umi 方案文件" hidden>
+          <p class="preset-file-help">导入、导出和重命名不改变硬件。仅支持 Umi 方案 JSON，最多 64 KiB / 50 个方案；分享前请检查方案名称与设置。</p>
+          <section class="preset-import" id="preset-import-preview" aria-labelledby="preset-import-title" hidden>
+            <h3 id="preset-import-title">确认要导入的方案</h3>
+            <p class="hint">只加入方案列表，不自动应用；同名方案保留两份，不覆盖已有设置。跨机型使用仍需在应用时检查设备能力。</p>
+            <div class="preset-import-list" id="preset-import-list"></div>
+            <div class="btn-row">
+              <button id="btn-preset-import-save" class="primary">保存到我的方案</button>
+              <button id="btn-preset-import-cancel" class="ghost">取消导入</button>
+            </div>
+          </section>
           <div class="preset-form" id="preset-form" hidden>
             <label>方案名称 <input id="preset-name" maxlength="24" placeholder="例如：游戏 / 安静 / 夜间"></label>
             <div class="preset-includes">

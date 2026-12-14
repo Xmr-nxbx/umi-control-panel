@@ -141,6 +141,28 @@ class Hardware:
         with self.lock:
             return dict(self.state)
 
+    def refresh_status(self):
+        """主动问一轮 OEM 状态（只读）。唤醒后旧缓存可能还是睡眠前的 turbo，
+        不刷新就看不出服务已经把档位重灌成了 office。"""
+        asked = False
+        for ch in self.channels:
+            fn = getattr(ch, 'request_status', None)
+            if not callable(fn) or not ch.alive:
+                continue
+            try:
+                asked = bool(fn()) or asked
+            except Exception as exc:                       # noqa: BLE001
+                self.log.warn('[硬件] 刷新状态失败（忽略）：%r' % (exc,))
+        return asked
+
+    def expect_wake_reset(self, seconds=ECHO_SUPPRESS_S):
+        """睡眠唤醒后服务重灌档位会改 EC 档位字节，别把这次变化当成实体键。
+
+        否则既会弹一句假的「你按了造物者键」，又会下一把 900 秒按键优先锁。
+        """
+        self.ec.expect_fan_key_change(
+            seconds=seconds, why='系统睡眠唤醒后服务重设档位')
+
     # ---------- 写 ----------
     def set_mode(self, mode, reason='', on_applied=None):
         if mode not in MODE_LABELS:
@@ -232,12 +254,69 @@ class Hardware:
                                               direction=direction, welcome=welcome)
         return False, 'GCUBridge 未连接，键盘灯效写不了'
 
+    def pl_limits(self):
+        """OEM 在 Fan/Status 里报的 PL1/PL2/PL4 边界；没连上或没问到就是 None。"""
+        for ch in self.channels:
+            if hasattr(ch, 'pl_limits') and ch.alive:
+                return ch.pl_limits()
+        return None
+
     def set_power_limits(self, pl1=None, pl2=None, pl4=None):
         """临时改当前档位的功耗墙。边界与拒发逻辑在 MqttChannel.set_power_limits。"""
         for ch in self.channels:
             if hasattr(ch, 'set_power_limits') and ch.alive:
-                return ch.set_power_limits(pl1=pl1, pl2=pl2, pl4=pl4)
+                ok, detail = ch.set_power_limits(pl1=pl1, pl2=pl2, pl4=pl4)
+                if ok:
+                    # 服务约 2 秒后回写 0x0783-0x0785，提前打招呼，别当成「别人改的墙」
+                    for reg in ('ADDR_PL1_SETTING_VALUE', 'ADDR_PL2_SETTING_VALUE',
+                                'ADDR_PL4_SETTING_VALUE'):
+                        self.ec.expect_external_change(reg, 15.0, '面板下发功耗墙')
+                return ok, detail
         return False, 'GCUBridge 未连接，功耗墙写不了'
+
+    # ---------- 2026-11-07 移植批次：设备开关 / 强冷 / 分风扇 / 灯效休眠 ----------
+    def set_touchpad(self, on):
+        for ch in self.channels:
+            if hasattr(ch, 'set_touchpad') and ch.alive:
+                return ch.set_touchpad(on)
+        return False, 'GCUBridge 未连接，触摸板写不了'
+
+    def set_usb_charger(self, on):
+        for ch in self.channels:
+            if hasattr(ch, 'set_usb_charger') and ch.alive:
+                cur = ch.usb_charger_state()
+                ok, detail = ch.set_usb_charger(on)
+                if ok and cur is not bool(on):
+                    # 服务写 EC 0x0767（ADDR_TRIGGER_BYTE，在监听清单里），提前打招呼
+                    self.ec.expect_external_change('ADDR_TRIGGER_BYTE', 15.0,
+                                                   '面板下发 USB 关机充电')
+                return ok, detail
+        return False, 'GCUBridge 未连接，USB 关机充电写不了'
+
+    def set_fan_boost(self, on):
+        for ch in self.channels:
+            if hasattr(ch, 'set_fan_boost') and ch.alive:
+                cur, _support = ch.fan_boost_state()
+                ok, detail = ch.set_fan_boost(on)
+                if ok and cur is not bool(on):
+                    # 强冷写的是 0x0751 bit6——风扇字节在按键监听里，不压住就会被
+                    # 当成「有人按了造物者键」：弹假提示 + 900 秒按键优先锁。
+                    self.ec.expect_fan_key_change(
+                        why='面板下发风扇强冷%s' % ('开' if on else '关'))
+                return ok, detail
+        return False, 'GCUBridge 未连接，风扇强冷写不了'
+
+    def set_fan_respective(self, enabled):
+        for ch in self.channels:
+            if hasattr(ch, 'set_fan_respective') and ch.alive:
+                return ch.set_fan_respective(enabled)
+        return False, 'GCUBridge 未连接，分风扇写不了'
+
+    def set_lighting_timer(self, seconds):
+        for ch in self.channels:
+            if hasattr(ch, 'set_lighting_timer') and ch.alive:
+                return ch.set_lighting_timer(seconds)
+        return False, 'GCUBridge 未连接，灯效休眠写不了'
 
     def start_mqtt_capture(self, minutes=10):
         return self.mqtt.start_capture(minutes)

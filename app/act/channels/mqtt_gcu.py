@@ -22,6 +22,8 @@ from app.act.channels.base import (Channel, CAP_MODE_READ, CAP_MODE_WRITE, CAP_P
                                    CAP_LIGHTING_EFFECT_WRITE, CAP_DGPU,
                                    CAP_WINKEY_WRITE, CAP_BATTERY_MODE_WRITE, CAP_FAN_CURVE,
                                    CAP_FAN_CURVE_WRITE, CAP_TCC_WRITE, CAP_FAN_SWITCH_WRITE,
+                                   CAP_TOUCHPAD_WRITE, CAP_USB_CHARGER_WRITE, CAP_FAN_BOOST,
+                                   CAP_FAN_RESPECTIVE_WRITE, CAP_LIGHTING_TIMER_WRITE,
                                    MODE_LABELS, MODE_VERIFIED)
 from app.paths import ROOT_DIR
 
@@ -52,6 +54,11 @@ MODE_ACTION = {'office': 'OPERATING_OFFICE_MODE', 'turbo': 'OPERATING_TURBO_MODE
 # Creator Center 键盘页的七个灯效按钮。报文契约来自 2026-10-20 的抓包
 # （logs/mqtt-capture-20261020-205150.jsonl），值就是 OEM 的 RGBKB_Effect 名字。
 LIGHTING_EFFECTS = ('Single', 'Breathing', 'Wave', 'Rainbow', 'Mix', 'Flash', 'Music')
+
+# 灯效休眠定时器的官方档位（秒）。KEYBOARD_LIGHTBAR_TIMER_ON 的字段名叫 Mins，
+# 但 KeyboardCloseTimer.SetKeyboardCloseTime(int seconds) 里 Interval=seconds*1000，
+# 所以是秒不是分钟；0=关。只收官方 presets，不收任意值。
+LIGHTING_TIMER_SECONDS = (10, 15, 20, 30, 45, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 10800)
 
 
 def _kb_colors(kb):
@@ -223,7 +230,9 @@ class MqttChannel(Channel):
         self._cap_error = None
         for cap in (CAP_MODE_READ, CAP_MODE_WRITE, CAP_PL_READ, CAP_PL_WRITE, CAP_RGB,
                     CAP_DGPU, CAP_WINKEY_WRITE, CAP_BATTERY_MODE_WRITE, CAP_FAN_CURVE,
-                    CAP_FAN_CURVE_WRITE, CAP_TCC_WRITE, CAP_FAN_SWITCH_WRITE):
+                    CAP_FAN_CURVE_WRITE, CAP_TCC_WRITE, CAP_FAN_SWITCH_WRITE,
+                    CAP_TOUCHPAD_WRITE, CAP_USB_CHARGER_WRITE, CAP_FAN_BOOST,
+                    CAP_FAN_RESPECTIVE_WRITE, CAP_LIGHTING_TIMER_WRITE):
             self.caps[cap] = 'unsupported'
         self.detail = {'enabled': self.enabled, 'broker': '%s:%s' % (self.host, self.port)}
 
@@ -269,7 +278,9 @@ class MqttChannel(Channel):
                 # 上一版只收了 Win 锁，功耗墙升 verified 之后这个口子会更明显。
                 for cap in (CAP_MODE_WRITE, CAP_PL_WRITE, CAP_RGB_WRITE, CAP_WINKEY_WRITE,
                             CAP_BATTERY_MODE_WRITE, CAP_FAN_CURVE, CAP_FAN_CURVE_WRITE,
-                            CAP_TCC_WRITE, CAP_FAN_SWITCH_WRITE):
+                            CAP_TCC_WRITE, CAP_FAN_SWITCH_WRITE,
+                            CAP_TOUCHPAD_WRITE, CAP_USB_CHARGER_WRITE, CAP_FAN_BOOST,
+                            CAP_FAN_RESPECTIVE_WRITE, CAP_LIGHTING_TIMER_WRITE):
                     self.caps[cap] = 'unsupported'
                 self.detail['reason'] = '未连接：%s' % self._kick_reason
                 for _ in range(int(backoff * 10)):
@@ -377,6 +388,15 @@ class MqttChannel(Channel):
         self.detail['battery_write_reason'] = ('档位语义已确认，但充电门控在同代机型上有'
                                                '损坏电池的前例（CVE-2026-64143），'
                                                '用户点头之前不下发')
+        # 2026-11-07 tools/device_switches_test.py 真机验证：以下四项均完成
+        # 基线→翻转→MQTT+EC 回读→还原；触摸板只改了 OEM 状态，EC 没落位，继续锁住。
+        for cap in (CAP_USB_CHARGER_WRITE, CAP_FAN_BOOST,
+                    CAP_FAN_RESPECTIVE_WRITE, CAP_LIGHTING_TIMER_WRITE):
+            self.caps[cap] = 'verified'
+        self.caps[CAP_TOUCHPAD_WRITE] = 'unknown'
+        self.detail['device_switches_reason'] = (
+            '2026-11-07 可逆验证通过：USB 关机充电、风扇强冷、CPU/GPU 分风扇、灯效休眠；'
+            '触摸板状态翻转但 EC 0x07AE bit6 未变化，不开放写入')
         self.detail['reason'] = '已连接 GCUBridge'
         for topic in self.ASK_TOPICS:      # 连上就先问一轮，两条控制主题各一条（见 _ask_status）
             cli.publish(topic, json.dumps({'Action': 'GETSTATUS'}))
@@ -1021,6 +1041,150 @@ class MqttChannel(Channel):
         sends.append('开关→%s' % ('开' if want_enabled else '关'))
         return True, '已下发：%s；回读 Fan/Status 确认' % '，'.join(sends)
 
+    # ---------- 设备开关：触摸板 / USB 关机充电 / 风扇强冷 ----------
+    def _setting_status(self):
+        return (self.payloads().get('Setting/Status') or {}).get('data') or {}
+
+    @staticmethod
+    def _switch_on(value, on_token):
+        """OEM 原文 'TOUCHPAD_TOGGLE_ON' → True；认不出来一律 None（不猜）。"""
+        text = str(value or '')
+        if not text or text == 'None' or '_' not in text:
+            return None
+        state = text.rsplit('_', 1)[-1]
+        if state not in ('ON', 'OFF'):
+            return None
+        return state == on_token
+
+    def touchpad_state(self):
+        return self._switch_on(self._setting_status().get('TouchpadToggle'), 'ON')
+
+    def set_touchpad(self, on):
+        """触摸板开关；2026-11-07 实测只翻转 OEM 状态，EC 0x07AE bit6 未变化。
+
+        不能据此证明硬件生效，能力保持 unknown，专用 HTTP 接口会拒绝变化写入。
+        当前状态读不到也不发（没有基线谈不上还原）。
+        """
+        cur = self.touchpad_state()
+        if cur is None:
+            return False, '读不到 Setting/Status.TouchpadToggle，拒绝下发'
+        want = bool(on)
+        if cur == want:
+            return True, '触摸板已经是%s，不用动' % ('开' if want else '关')
+        return self.send_action('TOUCHPAD_TOGGLE_ON' if want else 'TOUCHPAD_TOGGLE_OFF',
+                                note='触摸板%s' % ('开' if want else '关'))
+
+    def usb_charger_state(self):
+        return self._switch_on(self._setting_status().get('UsbCharger'), 'ON')
+
+    def set_usb_charger(self, on):
+        """USB 关机充电。服务侧写 EC 0x0767 bit4（开=置位）+ 注册表。"""
+        cur = self.usb_charger_state()
+        if cur is None:
+            return False, '读不到 Setting/Status.UsbCharger，拒绝下发'
+        want = bool(on)
+        if cur == want:
+            return True, 'USB 关机充电已经是%s，不用动' % ('开' if want else '关')
+        return self.send_action('USB_CHARGER_ON' if want else 'USB_CHARGER_OFF',
+                                note='USB 关机充电%s' % ('开' if want else '关'))
+
+    def fan_boost_state(self):
+        """强冷开关与支持标志。Fan/Status 与 Tray/Status 都报 FanBoostEnable，以前者为准。"""
+        fan = self._fan_status()
+        if not fan:
+            return None, None
+        enabled = self._fan_num(fan, 'FanBoostEnable')
+        support = fan.get('FanBoostBtnSupport')
+        return (None if enabled is None else enabled == 1), (support is True)
+
+    def set_fan_boost(self, on):
+        """风扇强冷：服务写 EC 0x0751 bit6（当前档字节 |0x40），只动这一个位。
+
+        噪音会立刻变大（风扇满转），方向是加强散热、无温度风险；
+        本机 FanBoostBtnSupport=true 才发。切档会被服务按档位重算这个位。
+        """
+        cur, support = self.fan_boost_state()
+        if support is not True:
+            return False, 'Fan/Status 没报 FanBoostBtnSupport=true，本机不支持强冷，拒发'
+        if cur is None:
+            return False, '读不到 Fan/Status.FanBoostEnable，拒绝下发'
+        want = bool(on)
+        if cur == want:
+            return True, '风扇强冷已经是%s，不用动' % ('开' if want else '关')
+        return self.send_action('FAN_BOOST_ON' if want else 'FAN_BOOST_OFF',
+                                note='风扇强冷%s' % ('开' if want else '关'))
+
+    # ---------- CPU/GPU 分风扇 ----------
+    def set_fan_respective(self, enabled):
+        """CPU/GPU 风扇独立控制。契约（FanTable_Manager1p5_CML.cs）：
+        {"Action":"SET_FAN_CONTROL_RESPECTIVE","Name":<当前表名>,"FanControlRespective":bool}
+
+        服务做四件事：激活该表 → 刷新表内标志 → 写 EC 0x07C5 bit7 → 落盘 JSON。
+        与写曲线同一道门禁：m_FanSafetyProtect!=0 时服务**静默忽略**这条命令，
+        所以高温保护置位时我们拒发；表名必须取自新鲜的 Fan/Table，不能写死。
+        """
+        if not self.allow_write:
+            return False, '写操作未在配置中允许（config.hardware.ec.allow_write=false）'
+        if self.caps.get(CAP_FAN_RESPECTIVE_WRITE) != 'verified':
+            return False, ('分风扇控制还没验证（当前 %s），拒绝下发'
+                           % (self.caps.get(CAP_FAN_RESPECTIVE_WRITE) or '未上报'))
+        want = bool(enabled)
+        current = self.fan_curve(wait_s=2.0)
+        if not current.get('ok'):
+            return False, '拿不到当前风扇表，拒绝写：%s' % (current.get('reason') or '未知原因')
+        if current.get('stale'):
+            return False, '当前风扇表是 stale 缓存，拒绝写：请重新读取后再试'
+        name = current.get('name')
+        if not name:
+            return False, '当前表没报名字，拒绝写'
+        if current.get('fan_control_respective') is want:
+            return True, '分风扇已经是%s，不用动' % ('开' if want else '关')
+        status = self._status_fresh()
+        protect = (status or {}).get('FAN_SafetyProtect')
+        if str(protect).strip() != '0':
+            return False, ('高温保护开着（FAN_SafetyProtect=%r）：服务会静默忽略这条命令，拒发'
+                           % (protect,))
+        ok, detail = self.send_action('SET_FAN_RESPECTIVE',
+                                      extra={'Name': name, 'FanControlRespective': want},
+                                      note='分风扇%s（%s）' % ('开' if want else '关', name))
+        if not ok:
+            return False, detail
+        after = self.fan_curve(wait_s=2.5)
+        if after.get('ok') and after.get('fan_control_respective') is want:
+            return True, '已下发并回读一致：%s 分风扇%s' % (name, '开' if want else '关')
+        return True, '已下发，但回读还没确认（服务可能正忙），请稍后看风扇曲线卡的状态'
+
+    # ---------- 灯效休眠定时器 ----------
+    def lighting_timer_state(self):
+        """当前休眠秒数；0=关。读不到返回 None。"""
+        setting = self._setting_status()
+        if not setting:
+            return None
+        return self._fan_num(setting, 'CloseTimer')
+
+    def set_lighting_timer(self, seconds):
+        """无操作自动熄灭键盘/灯条灯光的定时器。0=关闭。
+
+        报文字段叫 Mins 但服务按秒用（KeyboardCloseTimer.Interval=seconds*1000），
+        只收 Creator Center 的官方档位；纯服务侧行为，不写 EC。
+        """
+        try:
+            secs = int(seconds)
+        except (TypeError, ValueError):
+            return False, '休眠时间必须是整数秒'
+        if secs != 0 and secs not in LIGHTING_TIMER_SECONDS:
+            return False, ('休眠时间只收官方档位 %s（秒），0=关闭，收到 %r'
+                           % (list(LIGHTING_TIMER_SECONDS), seconds))
+        cur = self.lighting_timer_state()
+        if cur is None:
+            return False, '读不到 Setting/Status.CloseTimer，拒绝下发'
+        if cur == secs:
+            return True, '灯效休眠已经是%s，不用动' % ('关' if secs == 0 else '%d 秒' % secs)
+        if secs == 0:
+            return self.send_action('KEYBOARD_LIGHTBAR_TIMER_OFF', note='灯效休眠关')
+        return self.send_action('KEYBOARD_LIGHTBAR_TIMER_ON', extra={'Mins': secs},
+                                note='灯效休眠 %d 秒' % secs)
+
     def read(self):
         payloads = self.payloads()
         out = {'source': 'mqtt'}
@@ -1058,6 +1222,7 @@ class MqttChannel(Channel):
         bar = data('HidLightbar/Status')
         kb = data('Keyboard/Status')
         fan = data('Fan/Status')
+        fan_table = data('Fan/Table')
         if not setting and not bar and not fan:
             return None
 
@@ -1086,9 +1251,8 @@ class MqttChannel(Channel):
             # 2026-09-30 01:16 观察3 已确认：用户连点三次，这里的 LOCK/UNLOCK/LOCK
             # 与 EC 的 ADDR_STAUTS_BYTE 0→1→0→1 逐条对齐。
             'win_key_locked': flag(setting.get('WinKey'), 'LOCK'),
-            # 触摸板：本机触摸板上有个**实体拨动开关**，这是它的读数。OEM 字符串表里
-            # 确实有 TOUCHPAD_TOGGLE_ON/OFF（cc-strings-all.txt、gcu-allfields.txt 都有），
-            # 但没验证过软件写下去会不会被实体开关盖掉，所以面板只读不写。
+            # 2026-11-07 实测 TOUCHPAD_TOGGLE_ON/OFF 只翻转这个 OEM 状态，
+            # EC 0x07AE bit6 始终未变，不能证明硬件生效，所以面板只读且 touchpad.write=unknown。
             'touchpad_on': flag(setting.get('TouchpadToggle'), 'ON'),
             'lightbar_on': flag(setting.get('LightBar'), 'ON'),
             'kb_single_color_on': flag(setting.get('SingleColorKBBL'), 'ON'),
@@ -1132,6 +1296,12 @@ class MqttChannel(Channel):
             'tcc_offset_max': num(fan.get('CPU_TccOffsetMaximum')) if fan else None,
             'fan_switch_speed_ms': num(fan.get('FAN_FanSwitchSpeed')) if fan else None,
             'fan_switch_speed_enabled': None if speed_switch is None else speed_switch == 1,
+            # 2026-11-07 移植批次的状态读数（写路径见 set_touchpad 等方法）
+            'close_timer_s': num(setting.get('CloseTimer')),
+            'fan_boost_on': (num(fan.get('FanBoostEnable')) == 1) if fan else None,
+            'fan_boost_support': fan.get('FanBoostBtnSupport') is True if fan else None,
+            # Fan/Table 只在被问到时才来；没问 over 就是 None，面板显示「未回读」
+            'fan_respective': fan_table.get('FanControlRespective') if fan_table else None,
             # SPC 弹窗的只读项：Creator Center 的「仪表盘」里能看见，但本机没验证过
             # 写入可逆性（尤其核心电压偏移属于超频红线），面板只显示、不下发。
             'gpu_target_temp': num(fan.get('GPU_TargetTemperature')) if fan else None,
