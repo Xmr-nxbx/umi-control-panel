@@ -162,7 +162,12 @@ class Tray:
         if getattr(self, '_added', False):
             self.log.info('[托盘] 已挂载，图标颜色随档位变化（会话解锁事件：%s）' % (
                 '已注册' if getattr(self, '_session_on', False) else '不可用，靠空闲推断'))
-        return getattr(self, '_added', False)
+        else:
+            # 图标没挂上也要把消息窗口留着：托盘区只接受正常权限的进程，
+            # 但从受限上下文启动时，会话锁定/解锁与睡眠唤醒广播照样送到这个窗口。
+            self.log.warn('[托盘] 图标未挂载（本次启动的权限被托盘区拒绝），'
+                          '但消息窗口仍在：会话与睡眠唤醒广播照收')
+        return True
 
     def _register_session_notifications(self):
         """注册会话锁定/解锁通知。
@@ -207,7 +212,12 @@ class Tray:
         data.szTip = tip[:63]
         flag = NIM_ADD if not getattr(self, '_added', False) else NIM_MODIFY
         if not s32.Shell_NotifyIconW(flag, ctypes.byref(data)):
-            self.log.error('托盘图标添加失败')
+            if not getattr(self, '_icon_fail_logged', False):
+                self._icon_fail_logged = True
+                self.log.error('[托盘] 图标添加失败：本次进程的权限被托盘区拒绝'
+                               '（受限制上下文启动）。消息窗口仍在使用；'
+                               '要看到任务栏图标，请从桌面双击 Umi Control Panel.vbs'
+                               '或由登录自启拉起。')
             return
         self._added = True
         self.current_tip = tip

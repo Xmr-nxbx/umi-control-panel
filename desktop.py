@@ -13,8 +13,12 @@ def main(argv=None):
     parser.add_argument('--autostart', choices=('on', 'off'))
     args = parser.parse_args(argv)
     if args.autostart:
-        set_autostart(args.autostart == 'on')
-        print('登录自启已%s。' % ('开启（静默）' if args.autostart == 'on' else '关闭'))
+        on = args.autostart == 'on'
+        used = set_autostart(on)
+        where = ''
+        if on and used == 'startup':
+            where = '（注册表被系统挡住，已改用「启动」文件夹脚本）'
+        print('登录自启已%s%s。' % ('开启（静默）' if on else '关闭', where))
         return 0
     controller = DesktopController()
     from app.singleton import SingleInstance

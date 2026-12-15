@@ -13,6 +13,10 @@ from app.paths import ROOT_DIR
 
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 RUN_NAME = 'UmiControlPanel'
+# 受限制令牌（低完整性 / 只带 RESTRICTED SID 的进程）写不进 HKCU 的 Run 键：
+# 本机那个键上有 NT AUTHORITY\RESTRICTED 的只读 ACE，实测落盘时报 WinError 5。
+# 退路是「启动」文件夹里的自启脚本——文件访问不受那条 ACE 影响，登录时同样会被执行。
+STARTUP_NAME = 'UmiControlPanel 登录自启.vbs'
 NO_WINDOW = 0x08000000
 NEW_CONSOLE = 0x00000010
 
@@ -34,26 +38,109 @@ def autostart_command(root=ROOT_DIR):
     return subprocess.list2cmdline([host, str(Path(root) / 'Umi Control Panel.vbs'), '/background'])
 
 
+def startup_dir():
+    """当前用户的「启动」文件夹（登录时由资源管理器按顺序执行其中的脚本）。"""
+    base = os.environ.get('APPDATA')
+    if not base:
+        base = str(Path.home() / 'AppData' / 'Roaming')
+    return Path(base) / 'Microsoft' / 'Windows' / 'Start Menu' / 'Programs' / 'Startup'
+
+
+def startup_path():
+    return startup_dir() / STARTUP_NAME
+
+
+def startup_script(root=ROOT_DIR):
+    """启动文件夹里那个 vbs 的内容：隐藏启动本项目自带的「登录自启」入口。
+
+    只调用本软件自己的 VBS（/background 会走 main.py --supervise --no-browser），
+    不拼用户输入、不写死主程序路径，项目搬家后重装自启即可跟上。
+    """
+    host = str(Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'wscript.exe')
+    target = str(Path(root) / 'Umi Control Panel.vbs')
+    return ('\' 由 Umi Control Panel 写入：登录后静默启动面板服务\r\n'
+            'Dim sh\r\n'
+            'Set sh = CreateObject("WScript.Shell")\r\n'
+            'sh.Run """%s"" ""%s"" /background", 0, False\r\n' % (host, target))
+
+
+def startup_matches(root=ROOT_DIR):
+    """启动文件夹里那份自启脚本是不是指向当前这个安装目录。"""
+    path = startup_path()
+    if not path.exists():
+        return False
+    try:
+        text = path.read_text(encoding='utf-16')
+    except (OSError, UnicodeError):
+        return False
+    return str(Path(root)) in text
+
+
 def autostart_status(root=ROOT_DIR):
     import winreg
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
             value, _ = winreg.QueryValueEx(key, RUN_NAME)
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError):
+        value = None
+    startup = startup_matches(root)
+    if value is None and not startup:
         return {'enabled': False, 'current': False}
-    return {'enabled': True, 'current': value == autostart_command(root)}
+    return {'enabled': True, 'current': startup or value == autostart_command(root)}
 
 
 def set_autostart(enabled, root=ROOT_DIR):
+    """装/卸登录自启，返回实际用的机制（registry / startup）。
+
+    优先写 HKCU 的 Run 键（资源管理器会直接执行命令行）。
+    受限制令牌写不进那个键（本机实测 WinError 5），这时退到「启动」文件夹里的
+    vbs：登录时同样会被执行，只是多一个文件。
+    """
     import winreg
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
-        if enabled:
-            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, autostart_command(root))
-        else:
-            try:
-                winreg.DeleteValue(key, RUN_NAME)
-            except FileNotFoundError:
-                pass
+    error = None
+    registry_ok = False
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, autostart_command(root))
+            else:
+                try:
+                    winreg.DeleteValue(key, RUN_NAME)
+                except FileNotFoundError:
+                    pass
+        registry_ok = True
+    except OSError as exc:                    # 受限制令牌/组策略会拿到 WinError 5
+        error = exc
+    if enabled:
+        if registry_ok:
+            _remove_startup(root)             # 改用注册表后别留双份，免得登录时启两次
+            return 'registry'
+        _write_startup(root)                  # 写不进去才退到「启动」文件夹；再失败就抛出去
+        return 'startup'
+    # 关闭：两条路都清掉，清掉任意一条就算成功
+    removed = _remove_startup(root)
+    if registry_ok:
+        return 'registry'
+    if removed:
+        return 'startup'
+    raise error
+
+
+def _write_startup(root=ROOT_DIR):
+    path = startup_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(startup_script(root), encoding='utf-16')
+
+
+def _remove_startup(root=ROOT_DIR):
+    """只删指向这个安装目录的那份自启脚本，别人的/别的程序的一律不碰。"""
+    if not startup_matches(root):
+        return False
+    try:
+        startup_path().unlink()
+    except OSError:
+        return False
+    return True
 
 
 class DesktopController:
@@ -171,8 +258,12 @@ class DesktopController:
         return '已请求样式预览；没有切换性能或发送硬件命令。'
 
     def toggle_autostart(self, enabled):
-        set_autostart(enabled, str(self.root))
-        return '已%s登录后静默启动；没有停止当前服务。' % ('开启' if enabled else '关闭')
+        used = set_autostart(enabled, str(self.root))
+        where = ''
+        if enabled and used == 'startup':
+            where = '（注册表写不进去，已改用「启动」文件夹脚本）'
+        return '已%s登录后静默启动%s；没有停止当前服务。' % (
+            '开启' if enabled else '关闭', where)
 
     def open_folder(self, kind):
         if kind not in ('data', 'scripts'):

@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.desktop.controller import DesktopController, autostart_command, set_autostart, autostart_status
+from app.desktop.controller import (DesktopController, STARTUP_NAME, autostart_command,
+                                    set_autostart, autostart_status)
 from app.logx import Log
 
 
@@ -161,6 +162,37 @@ class DesktopControllerTests(unittest.TestCase):
         import winreg
         with patch.object(winreg, 'OpenKey'), patch.object(winreg, 'QueryValueEx', return_value=('old console command', 1)):
             self.assertEqual(autostart_status(str(self.root)), {'enabled': True, 'current': False})
+
+    def test_autostart_falls_back_to_startup_folder_when_registry_denied(self):
+        """受限制令牌写不进 HKCU Run（实测 WinError 5）：退到「启动」文件夹脚本。"""
+        import winreg
+        folder = self.root / 'Startup'
+        folder.mkdir()
+        path = folder / STARTUP_NAME
+        with patch('app.desktop.controller.startup_dir', return_value=folder), \
+                patch.object(winreg, 'CreateKeyEx', side_effect=PermissionError(13, 'denied')), \
+                patch.object(winreg, 'OpenKey', side_effect=FileNotFoundError):
+            self.assertEqual(set_autostart(True, str(self.root)), 'startup')
+            text = path.read_text(encoding='utf-16')
+            self.assertIn(str(self.root), text)
+            self.assertIn('/background', text)
+            self.assertIn('wscript.exe', text)
+            self.assertEqual(autostart_status(str(self.root)), {'enabled': True, 'current': True})
+            self.assertEqual(autostart_status(str(self.root) + '-搬走'), {'enabled': False, 'current': False})
+            set_autostart(False, str(self.root))
+            self.assertFalse(path.exists())
+            self.assertEqual(autostart_status(str(self.root)), {'enabled': False, 'current': False})
+
+    def test_autostart_registry_win_keeps_single_mechanism(self):
+        """注册表写得进去时只用注册表：不能在「启动」文件夹再留一份，登录时会启两次。"""
+        import winreg
+        folder = self.root / 'Startup'
+        folder.mkdir()
+        with patch('app.desktop.controller.startup_dir', return_value=folder), \
+                patch.object(winreg, 'CreateKeyEx'), \
+                patch.object(winreg, 'SetValueEx'):
+            self.assertEqual(set_autostart(True, str(self.root)), 'registry')
+        self.assertFalse((folder / STARTUP_NAME).exists())
 
     def test_log_survives_closed_or_missing_console(self):
         with patch('app.logx.data_path', return_value=str(self.root / 'log.txt')):
