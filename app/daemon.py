@@ -627,13 +627,18 @@ class Daemon:
         用户报的第二个痛点是「息屏后亮屏时性能模式自动关闭」。以前只能靠
         「空闲 ≥5 秒突然变成 <0.6 秒」推断有人回来了，会漏、会晚；解锁事件
         一到位就直接续上缓冲窗口，档位不会在用户动手前掉下去。
+
+        `display_on` 是这台机器真正的触发点：它只设了关屏时间、没有睡眠/休眠，
+        所以睡眠广播永远不来，造物者模式是「屏幕关→开」那一下被 GCUService
+        重灌掉的（2026-12-15 21:48 实测：EC 16→160、PL1 75→10，两秒后补回 75）。
         """
         now = time.time()
-        if kind in ('unlock', 'resume'):
-            return self._handle_resume(now, '解锁' if kind == 'unlock' else '睡眠唤醒')
-        if kind != 'unlock':
-            self.log.info('[会话] 锁定/休眠：接下来档位只按负载和温度走')
-            return False
+        if kind in ('unlock', 'resume', 'display_on'):
+            return self._handle_resume(now, {'unlock': '解锁', 'resume': '睡眠唤醒',
+                                             'display_on': '屏幕点亮'}[kind])
+        self.log.info('[会话] %s：接下来档位只按负载和温度走' % (
+            {'lock': '锁定', 'suspend': '系统休眠', 'display_off': '屏幕关闭'}.get(kind, kind)))
+        return False
 
     def set_mode_now(self, mode):
         """直接下发硬件档位（不改编排意图）。

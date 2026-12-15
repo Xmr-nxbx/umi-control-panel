@@ -190,6 +190,18 @@ def t_note_session():
     assert d3._creator_reassert_after == 0.0
 
 
+@case('屏幕点亮事件按唤醒处理（本机没有睡眠，只有关屏）')
+def t_display_on_resume():
+    d = make_daemon({}, StubHw(mode='office'))
+    assert d.note_session('display_on') is True
+    assert d._creator_reassert_after > 0
+    assert d.hw.wake_reset == 1 and d.hw.refreshed == 1
+    d2 = make_daemon({}, StubHw(mode='office'))
+    assert d2.note_session('display_off') is False
+    assert d2._creator_reassert_after == 0.0
+    assert d2.hw.wake_reset == 0
+
+
 @case('唤醒补发失败会保留任务，稍后重试而不是丢掉')
 def t_failed_wake_retries():
     hw = StubHw(mode='office')

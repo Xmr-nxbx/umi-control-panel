@@ -59,6 +59,12 @@ WM_POWERBROADCAST = 0x0218         # 睡眠/唤醒广播：进入睡眠再亮屏
 PBT_APMSUSPEND = 0x0004
 PBT_APMRESUMESUSPEND = 0x0007
 PBT_APMRESUMEAUTOMATIC = 0x0012
+PBT_POWERSETTINGCHANGE = 0x8014    # 显示器开关这类「电源设置变了」的通知
+# 用户这台机器只设了「关闭屏幕」的时间，根本没有睡眠/休眠：造物者模式是被
+# 「屏幕关→开」这一下让 GCUService 重灌掉的，所以必须单独认这个通知。
+POWER_SETTING_DISPLAY = (0x6FE69556, 0x704A, 0x47A0,
+                         (0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47))  # GUID_CONSOLE_DISPLAY_STATE
+DEVICE_NOTIFY_WINDOW_HANDLE = 0
 TPM_RETURNCMD = 0x0100
 TPM_RIGHTBUTTON = 0x0002
 MF_STRING = 0x0000
@@ -102,6 +108,53 @@ class _MSG(ctypes.Structure):
     _fields_ = [('hwnd', wt.HWND), ('message', ctypes.c_uint),
                 ('wParam', wt.WPARAM), ('lParam', wt.LPARAM),
                 ('time', ctypes.c_uint), ('pt', wt.POINT)]
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [('Data1', ctypes.c_ulong), ('Data2', ctypes.c_ushort),
+                ('Data3', ctypes.c_ushort), ('Data4', ctypes.c_ubyte * 8)]
+
+
+class _POWERBROADCAST_SETTING(ctypes.Structure):
+    """WM_POWERBROADCAST/PBT_POWERSETTINGCHANGE 的 lParam 指向它。"""
+    _fields_ = [('PowerSetting', _GUID), ('DataLength', wt.DWORD),
+                ('Data', ctypes.c_ubyte * 16)]
+
+
+DISPLAY_STATE_GUID = _GUID(
+    POWER_SETTING_DISPLAY[0], POWER_SETTING_DISPLAY[1], POWER_SETTING_DISPLAY[2],
+    (ctypes.c_ubyte * 8)(*POWER_SETTING_DISPLAY[3]))
+
+
+def same_guid(left, right):
+    return (left.Data1, left.Data2, left.Data3, tuple(left.Data4)) == \
+           (right.Data1, right.Data2, right.Data3, tuple(right.Data4))
+
+
+def display_state_of(lparam):
+    """把一个 PBT_POWERSETTINGCHANGE 的 lParam 解成「屏幕亮/灭」。
+
+    返回 True=点亮、False=关闭、None=不是显示器那条设置（照旧忽略）。
+    这是用户这台机器的真实触发点：没有睡眠，只有关屏，造物者模式是被
+    「屏幕关→开」让服务重灌掉的（2026-12-15 实测）。
+    """
+    if not lparam:
+        return None
+    try:
+        setting = ctypes.cast(ctypes.c_void_p(int(lparam)),
+                              ctypes.POINTER(_POWERBROADCAST_SETTING)).contents
+    except Exception:                                      # noqa: BLE001
+        return None
+    if not same_guid(setting.PowerSetting, DISPLAY_STATE_GUID):
+        return None
+    if setting.DataLength < 1:
+        return None
+    value = setting.Data[0]
+    if value == 0:                                         # GUID_CONSOLE_DISPLAY_STATE_OFF
+        return False
+    if value in (1, 2):                                    # _ON / _DIM
+        return True
+    return None
 
 
 class Tray:
@@ -158,6 +211,7 @@ class Tray:
             self.log.error('托盘窗口创建失败')
             return False
         self._register_session_notifications()
+        self._register_display_notification()
         self._update_icon('unknown', '正在读取状态')
         if getattr(self, '_added', False):
             self.log.info('[托盘] 已挂载，图标颜色随档位变化（会话解锁事件：%s）' % (
@@ -190,6 +244,31 @@ class Tray:
             self.log.warn('[托盘] 会话通知注册失败 err=%s，亮屏缓冲退回空闲时间推断'
                           % k32.GetLastError())
         return ok
+
+    def _register_display_notification(self):
+        """订阅「显示器开关」这条电源设置。
+
+        用户这台机器只设了关屏时间、没有睡眠/休眠，所以睡眠唤醒广播永远不会来；
+        造物者模式是被「屏幕关→开」这一下让 GCUService 重灌掉的。
+        注册必须在这个窗口所属的线程里做（通知是发给窗口的）。
+        """
+        if not self.hwnd or getattr(self, '_display_registered', False):
+            return False
+        try:
+            u32.RegisterPowerSettingNotification.restype = wt.HANDLE
+            u32.RegisterPowerSettingNotification.argtypes = [wt.HANDLE, ctypes.c_void_p,
+                                                             wt.DWORD]
+            handle = u32.RegisterPowerSettingNotification(
+                self.hwnd, ctypes.byref(DISPLAY_STATE_GUID), DEVICE_NOTIFY_WINDOW_HANDLE)
+        except Exception as exc:                           # noqa: BLE001
+            self.log.warn('[托盘] 屏幕开关订阅异常：%r' % (exc,))
+            return False
+        self._display_handle = handle or None
+        self._display_registered = bool(handle)
+        if not handle:
+            self.log.warn('[托盘] 屏幕开关订阅失败 err=%s，只能靠 EC 轮询发现被重灌' %
+                          k32.GetLastError())
+        return self._display_registered
 
     def _make_icon(self, tier):
         if tier not in self._tied:
@@ -323,6 +402,13 @@ class Tray:
                 self.log.info('[托盘] 电源广播：系统进入睡眠（wparam=0x%02X）' % wparam)
                 self._session_event('suspend')
                 return 1
+            elif wparam == PBT_POWERSETTINGCHANGE:
+                state = display_state_of(lparam)
+                if state is None:
+                    return 0
+                self.log.info('[托盘] 屏幕%s（显示器电源设置）' % ('点亮' if state else '关闭'))
+                self._session_event('display_on' if state else 'display_off')
+                return 1
             return 0
         if msg == WM_TRAY:
             if lparam == WM_LBUTTONUP or lparam == WM_LBUTTONDBLCLK:
@@ -356,6 +442,12 @@ class Tray:
                 except Exception:                           # noqa: BLE001
                     pass
                 self._session_on = False
+            if getattr(self, '_display_registered', False):
+                try:
+                    u32.PowerSettingUnregisterNotification(self._display_handle)
+                except Exception:                           # noqa: BLE001
+                    pass
+                self._display_registered = False
         except Exception as exc:                           # noqa: BLE001
             import traceback
             self.log.error('[托盘] 线程异常退出：%r | %s' % (
