@@ -141,6 +141,31 @@ def t_expired_window_still_detects_key():
     assert st.hold_last, '按键前后值没记录'
 
 
+@case('造物者守护开着：服务把档位重刷成省电不算按键（不弹「省电模式」、不抢优先锁）')
+def t_service_reset_not_key():
+    st = _stub(echo_left=0.0, prev=0x10, value=0xA0, keep_creator=True)
+    ec_gpd.EcChannel._watch(st)
+    assert st.took == [], '服务重刷档位被当成按键，抢了 900 秒优先锁：%s' % st.took
+    assert st.fired == [], '刚亮屏就弹「省电模式」是假反馈：%s' % st.fired
+    assert st.changes and st.changes[0].get('service_reset'), st.changes
+
+
+@case('造物者守护开着：人按回性能档仍然当按键（只吞降级方向）')
+def t_service_reset_only_downgrade():
+    st = _stub(echo_left=0.0, prev=0xA0, value=0x10, keep_creator=True)
+    ec_gpd.EcChannel._watch(st)
+    assert st.took == ['实体按键'], st.took
+    assert len(st.fired) == 1, st.fired
+
+
+@case('造物者守护关着：降成省电照旧按实体键处理（不改变老行为）')
+def t_service_reset_off_keeps_key_handling():
+    st = _stub(echo_left=0.0, prev=0x10, value=0xA0, keep_creator=False)
+    ec_gpd.EcChannel._watch(st)
+    assert st.took == ['实体按键'], st.took
+    assert len(st.fired) == 1, st.fired
+
+
 @case('回声窗口必须大于实测的服务延迟（24~26 秒）')
 def t_window_covers_measured_latency():
     assert ec_gpd.FAN_KEY_ECHO_S >= 40.0, ec_gpd.FAN_KEY_ECHO_S
@@ -240,16 +265,27 @@ def _line_with(src, needle):
     return line
 
 
-def _stub(echo_left):
+class _Cfg:
+    """只认 hardware.keep_creator_mode 的配置假件。"""
+    def __init__(self, keep):
+        self.keep = keep
+
+    def get(self, *keys, **kw):
+        if keys[:2] == ('hardware', 'keep_creator_mode'):
+            return self.keep
+        return kw.get('default')
+
+
+def _stub(echo_left, prev=0xA0, value=0x10, keep_creator=None):
     """造一个只够 _watch 用的假通道：只有档位字节会变。"""
     class _Dev:
         def read(self, addr):
-            return 0x10                      # 服务把 Turbo 写了回来
+            return value
 
     class _Stub:
         def __init__(self):
             self.dev = _Dev()
-            self._watch_prev = {ec_gpd.FAN_KEY: 0xA0}   # 之前是不亮/省电那一态
+            self._watch_prev = {ec_gpd.FAN_KEY: prev}
             self._expect = {}
             self.changes = []
             self.took = []
@@ -266,6 +302,8 @@ def _stub(echo_left):
             self.applied = []
             self._fan_key_echo_applied = (lambda: self.applied.append('applied')
                                           if echo_left > 0 else None)
+            if keep_creator is not None:
+                self.cfg = _Cfg(keep_creator)
 
         def addr(self, name):
             return 5 if name == ec_gpd.FAN_KEY else None

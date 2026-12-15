@@ -313,10 +313,14 @@ class Tray:
         if msg == WM_POWERBROADCAST:
             # 睡眠唤醒后 GCUService 会按它自己的 Init 重灌默认档，把造物者模式关掉。
             # 这里只负责把「系统刚醒」这个确定信号转给 daemon，补发 turbo 由它做。
+            # 记一行是必要的：真机上有的是 Modern Standby（屏幕灭而系统没挂起），
+            # 既可能收到广播、也可能只表现为「节拍没断」，事后要靠这行分辨走了哪条路。
             if wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
+                self.log.info('[托盘] 电源广播：系统唤醒（wparam=0x%02X）' % wparam)
                 self._session_event('resume')
                 return 1                   # 已处理：允许系统继续后续恢复流程
             elif wparam == PBT_APMSUSPEND:
+                self.log.info('[托盘] 电源广播：系统进入睡眠（wparam=0x%02X）' % wparam)
                 self._session_event('suspend')
                 return 1
             return 0

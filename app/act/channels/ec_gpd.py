@@ -126,6 +126,31 @@ FAN_KEY_ECHO_S = 45.0
 # MyFanCTLByteFlag 里带这个位的全是「用户自己的曲线」：
 # User_Fan_Mode=0x80、User_Fan_HiMode=0xA0、User_Fan_Level1~5=0x81~0x85
 USER_FAN_BIT = 0x80
+
+
+def service_reset_like(cfg, old, new):
+    """这次档位字节变化更像「服务重刷档位」而不是「人按了实体键」。
+
+    判据只有两条，而且都要求用户显式开着造物者守护（hardware.keep_creator_mode）：
+      1. 变了之后的取值落在 User_Fan 那一族（0x80 位 = 低功耗档）；
+      2. 变化之前不在那一族（正在性能/自适应档上）。
+    这种「性能 → 低功耗」的回落正是服务在唤醒/空闲后重刷 profile 的签名；
+    既然守护会立刻把它补回去，就不该弹提示、也不该抢按键优先锁。
+    人真的按了实体键要省电时也是这个方向，但在「始终造物者模式」下本来就该被补回，
+    提示「省电模式」反而是假反馈（用户 2026-12-15 亮屏实测：OSD 弹省电，两秒后回性能档）。
+    """
+    if cfg is None:
+        return False
+    try:
+        if not cfg.get('hardware', 'keep_creator_mode', default=False):
+            return False
+    except Exception:                                      # noqa: BLE001
+        return False
+    if new is None or not (new & USER_FAN_BIT):
+        return False
+    return old is not None and not (old & USER_FAN_BIT)
+
+
 # 2026-09-30 01:16 观察3（logs/观察3 + tools/out/mqtt-watch.txt）把这两个字节钉死了，
 # 两条通道的时间戳能一一对齐，不再是「候选」：
 #   ADDR_STAUTS_BYTE   Win 键锁定：0=没锁，1=锁着。用户连点三次，MQTT 那边依次是
@@ -545,6 +570,16 @@ class EcChannel:
                         except Exception as exc:           # noqa: BLE001
                             if self.log:
                                 self.log.warn('[EC变化] 生效回调异常（忽略）：%r' % (exc,))
+                    continue
+                if service_reset_like(getattr(self, 'cfg', None), old, value):
+                    # 造物者守护开着时，服务在唤醒/空闲时把档位重刷回低功耗是常态，
+                    # 而且面板一拍之内就会补回。按旧逻辑处理会有两个假象（用户实测到过）：
+                    #   ① 刚亮屏就弹一句「省电模式」——机器其实两秒后就回性能档了；
+                    #   ② 下一把 900 秒按键优先锁，把风扇自动跟随冻住。
+                    entry['service_reset'] = True
+                    if self.log:
+                        self.log.info('[EC变化] %s: %s → %s 判为服务重设档位'
+                                      '（造物者守护会补回），不算按键' % (name, old, value))
                     continue
                 # 实体按键刚被按过：一段时间内把风扇交给用户，面板不再自动跟随。
                 # 上一版没有这个让步，实测到按键改完 0 秒就被面板写回去。
